@@ -1583,6 +1583,94 @@ def audit_cursor_map(
     )
 
 
+# A measured count this many texels from a known texture size is the known
+# size seen through a frame-hidden edge texel or two; farther is a miscount.
+_KNOWN_COUNT_SNAP_TEXELS = 5
+# A profile's catalog size farther than this fraction from the measured count
+# is not trusted to re-place the lattice: it may name the wrong sign.
+_KNOWN_COUNT_TOLERANCE = 0.2
+# With the count known, a ladder pitch this far (relative) from the pitch
+# the edge stamps imply is a ladder that miscounted even when the count came
+# out within a few texels - which on a short axis it can (live: 61 rows read
+# at 5.31 px for a 64-row sign whose rows are 5.01 px).
+_KNOWN_PITCH_TOLERANCE = 0.005
+
+
+def _overhang_cost(overhang: float) -> float:
+    """How implausible a frame overhang (texture edge to quad edge) is.
+
+    Up to a few pixels of frame over the texture is normal; a texture edge
+    inside the visible quad is not, beyond the pixel or so an edge stamp's
+    centroid sits inside its texel.  Past those the cost climbs steeply but
+    smoothly, so a split that is borderline on one end and clearly right on
+    the other still wins.
+    """
+
+    if overhang < -1.5:
+        return 1.5 + 10.0 * (-1.5 - overhang)
+    if overhang > 4.5:
+        return 4.5 + 10.0 * (overhang - 4.5)
+    return abs(overhang)
+
+
+def rescale_to_known_count(
+    extent: tuple[float, float] | None,
+    edge_low: float | None,
+    edge_high: float | None,
+    known_count: int,
+) -> tuple[float, float] | None:
+    """The rendered pitch and a reference stamp centre, from a known count.
+
+    When the ladder's count disagrees with what the sign's texture is known
+    to be, its pitch is what went wrong (live: 978 and 906 texels read on a
+    1024-wide sign, the ladder locked to a rung it counted wrong at its
+    foot).  The outermost stamps the extent dabs left (``extent``) sit on
+    the first and last visible texels, so with the count known the pitch is
+    their distance over the visible texels between them - allowing for up
+    to two texels hidden under the frame at each end, chosen so the frame's
+    overhang past the quad edges stays physically small, as the sign-table
+    snap does.  Without extent stamps the quad edges alone place the
+    lattice; without those either there is nothing to go on.  Returns
+    ``(pitch, reference)`` with ``reference`` a stamp centre on the lattice,
+    or None.
+    """
+
+    if known_count < 2:
+        return None
+    if extent is not None:
+        low, high = float(extent[0]), float(extent[1])
+        best: tuple[float, float, float] | None = None
+        for hidden_low in range(0, 3):
+            for hidden_high in range(0, 3):
+                visible = known_count - hidden_low - hidden_high
+                if visible < 2:
+                    continue
+                pitch = (high - low) / (visible - 1)
+                if pitch <= 0:
+                    continue
+                origin = low - (hidden_low + 0.5) * pitch
+                end = origin + known_count * pitch
+                score = 0.0
+                # An edge stamp's centroid sits up to a pixel or so inside its
+                # texel's centre (the frame and the panel blend into it), so
+                # a texture edge a little inside the quad edge is still that
+                # split; well inside it, or far outside, is not.
+                for overhang in (
+                    None if edge_low is None else edge_low - origin,
+                    None if edge_high is None else end - edge_high,
+                ):
+                    if overhang is not None:
+                        score += _overhang_cost(overhang)
+                if best is None or score < best[0]:
+                    best = (score, pitch, low)
+        if best is not None:
+            return best[1], best[2]
+    if edge_low is not None and edge_high is not None and edge_high > edge_low:
+        pitch = (edge_high - edge_low) / known_count
+        return pitch, edge_low + pitch / 2.0
+    return None
+
+
 def measure_grid(
     canvas: Any,
     stamp_batch: "Callable[[GridProbePlan], np.ndarray]",
@@ -1591,6 +1679,8 @@ def measure_grid(
     stamp_hint: float,
     edges: tuple[float | None, float | None, float | None, float | None] | None = None,
     texture_sizes: "Sequence[tuple[int, int]] | None" = None,
+    known_size: "tuple[int, int] | None" = None,
+    known_exact: bool = False,
 ) -> TexelGridModel:
     """Measure both axes of the sign's texel grid.
 
@@ -1601,7 +1691,13 @@ def measure_grid(
     and of the smallest stamp, used only to lay the probes out.  ``edges`` are
     the sign quad's left, top, right, bottom in absolute screen pixels when
     they could be found in a capture; ``None`` entries fall back to the
-    rectangle.
+    rectangle.  ``known_size`` is the texture's (columns, rows) when the
+    sign is known - read off Rust's own export of it (``known_exact``) or
+    from the profile's catalog entry: a count the ladder gets wrong by more
+    than a frame-hidden texel or two is re-placed on it, because a plan
+    stretched onto a miscounted lattice lands its detail off the texels.
+    A catalog size too far from the measurement to be the same sign is
+    only warned about.
     """
 
     left, top = float(canvas.left), float(canvas.top)
@@ -1698,6 +1794,7 @@ def measure_grid(
         rect_high: float,
         edge_low: float | None,
         edge_high: float | None,
+        known_count: int | None = None,
     ) -> AxisFit:
         plan_rows = layout(across_high - across_start - 2.0 * stamp)
         stamps, spacing = plan_rows.stamps, plan_rows.spacing
@@ -1853,48 +1950,60 @@ def measure_grid(
             rungs.append((offset, copies))
         ladder = refine_pitch(base, rungs, coarse)
 
-        # The rendered lattice, from the ladder.
+        # The rendered lattice, from the ladder, and the cursor map fitted
+        # against it.  Both are placed again if the sign's known texture
+        # size shows the ladder miscounted (below, after the extent dabs).
+        def place(pitch: float, reference: float):
+            """Label the staircase jumps by a lattice; fit the cursor map to them.
+
+            ``reference`` is a stamp centre the lattice is phased on.  The
+            cursor map along this axis comes from every jump of every
+            staircase: the cursor position that crossed into a texel, where
+            across the axis it was seen, and which texel it was.  Fitted as
+            a plane, so a boundary that slides across the sign is followed.
+            """
+
+            phase = (reference - pitch / 2.0) % pitch
+
+            def texel_of(position: float) -> int:
+                return int(round((position - phase) / pitch - 0.5))
+
+            boundaries = [
+                (jump, across_mean, texel_of(level))
+                for flight, across_mean in staircases
+                for jump, level in zip(flight.jumps, flight.levels[1:])
+            ]
+            plane, plane_rms = fit_cursor_map(
+                boundaries, pitch, min_across_spread=0.2 * (across_high - across_start)
+            )
+            # k = a + b * along + c * across (+ d * along * across): summarised as
+            # a lattice and a shear at the middle of the sign for the log and the
+            # edge dabs; the painter uses the full map.
+            across_mid = (across_start + across_high) / 2.0
+            slope_mid = plane[1] + plane[3] * across_mid
+            aim_pitch = 1.0 / slope_mid
+            aim_origin = -plane[0] / slope_mid
+            aim_shear = -plane[2] / slope_mid
+            LOGGER.info(
+                "%s cursor map: %d boundaries from %d staircases in %d bands, pitch "
+                "%.4f px (rendered %.4f), origin %.2f, shear %+.5f px/px, twist %+.2e, "
+                "jumps %.2f texel rms off the fit",
+                name,
+                len(boundaries),
+                len(staircases),
+                len(band_starts),
+                aim_pitch,
+                pitch,
+                aim_origin,
+                aim_shear,
+                plane[3],
+                plane_rms,
+            )
+            return phase, texel_of, plane, aim_pitch, aim_origin, aim_shear
+
         pitch = ladder.pitch
-        phase = (base - pitch / 2.0) % pitch
-
-        def texel_of(position: float) -> int:
-            return int(round((position - phase) / pitch - 0.5))
-
-        # The cursor map along this axis, from every jump of every
-        # staircase: the cursor position that crossed into a texel, where
-        # across the axis it was seen, and which texel it was.  Fitted as a
-        # plane, so a boundary that slides across the sign is followed.
-        boundaries = [
-            (jump, across_mean, texel_of(level))
-            for flight, across_mean in staircases
-            for jump, level in zip(flight.jumps, flight.levels[1:])
-        ]
-        (plane_a, plane_b, plane_c, plane_d), plane_rms = fit_cursor_map(
-            boundaries, pitch, min_across_spread=0.2 * (across_high - across_start)
-        )
-        # k = a + b * along + c * across (+ d * along * across): summarised as
-        # a lattice and a shear at the middle of the sign for the log and the
-        # edge dabs; the painter uses the full map.
-        across_mid = (across_start + across_high) / 2.0
-        slope_mid = plane_b + plane_d * across_mid
-        aim_pitch = 1.0 / slope_mid
-        aim_origin = -plane_a / slope_mid
-        aim_shear = -plane_c / slope_mid
-        LOGGER.info(
-            "%s cursor map: %d boundaries from %d staircases in %d bands, pitch "
-            "%.4f px (rendered %.4f), origin %.2f, shear %+.5f px/px, twist %+.2e, "
-            "jumps %.2f texel rms off the fit",
-            name,
-            len(boundaries),
-            len(staircases),
-            len(band_starts),
-            aim_pitch,
-            pitch,
-            aim_origin,
-            aim_shear,
-            plane_d,
-            plane_rms,
-        )
+        phase, texel_of, plane, aim_pitch, aim_origin, aim_shear = place(pitch, base)
+        plane_a, plane_b, plane_c, plane_d = plane
         # Where the extent row sits across the axis, for aiming on it.
         extent_across = across_start + (
             stamps + min(len(offsets) * copies_per_rung, _LADDER_RUNG_ROWS * copies_per_rung)
@@ -1990,6 +2099,86 @@ def measure_grid(
             aim_shear=aim_shear,
             aim_coefficients=(plane_a, plane_b, plane_c, plane_d),
         )
+        miscounted = (
+            known_count is not None
+            and abs(fit.count - known_count) > _KNOWN_COUNT_SNAP_TEXELS
+        )
+        placed = (
+            rescale_to_known_count(extent, edge_low, edge_high, known_count)
+            if known_count is not None
+            else None
+        )
+        # A count within a few texels can still carry a badly wrong pitch on
+        # a short axis; with both quad edges in view the split is evidenced
+        # and the edge stamps' pitch is the better one.
+        mispitched = (
+            placed is not None
+            and not miscounted
+            and edge_low is not None
+            and edge_high is not None
+            and abs(placed[0] / fit.pitch - 1.0) > _KNOWN_PITCH_TOLERANCE
+        )
+        if known_count is not None and (miscounted or mispitched):
+            # The ladder miscounted (a frame hides at most a texel or two).
+            # Its pitch is what is wrong, and the extent stamps plus the
+            # known count give a better one; the cursor map's jump labels
+            # and the count are then read again against the new lattice.
+            from dataclasses import replace as _replace
+
+            if (
+                miscounted
+                and not known_exact
+                and abs(fit.count - known_count) > _KNOWN_COUNT_TOLERANCE * known_count
+            ):
+                LOGGER.warning(
+                    "%s: the probe counted %d texels but the profile's sign has %d - too "
+                    "far apart to be the same sign, so the count is left as measured; "
+                    "check which sign the profile names",
+                    name,
+                    fit.count,
+                    known_count,
+                )
+            else:
+                if placed is None:
+                    LOGGER.warning(
+                        "%s: the probe counted %d texels but this sign has %d, and with "
+                        "neither edge stamps nor quad edges the lattice cannot be re-placed",
+                        name,
+                        fit.count,
+                        known_count,
+                    )
+                else:
+                    pitch, reference = placed
+                    LOGGER.warning(
+                        "%s: the ladder counted %d texels of %.4f px but this sign's "
+                        "texture has %d (%s); re-placing the lattice from the edge "
+                        "stamps at %.4f px",
+                        name,
+                        fit.count,
+                        fit.pitch,
+                        known_count,
+                        "from Rust's export" if known_exact else "from the profile's sign",
+                        pitch,
+                    )
+                    phase, texel_of, plane, aim_pitch, aim_origin, aim_shear = place(
+                        pitch, reference
+                    )
+                    plane_a, plane_b, plane_c, plane_d = plane
+                    ladder = _replace(ladder, pitch=float(pitch))
+                    fit = fit_axis(
+                        staircase,
+                        ladder,
+                        reference_centre=reference,
+                        rect_low=rect_low,
+                        rect_high=rect_high,
+                        extent=extent,
+                        aim_origin=aim_origin,
+                        aim_pitch=aim_pitch,
+                        edge_low=edge_low,
+                        edge_high=edge_high,
+                        aim_shear=aim_shear,
+                        aim_coefficients=(plane_a, plane_b, plane_c, plane_d),
+                    )
         LOGGER.info(
             "%s: %d texels of %.4f px from %.2f; cursor %.4f px from %.2f (%s)",
             name,
@@ -2014,6 +2203,7 @@ def measure_grid(
         rect_high=right,
         edge_low=edge_left,
         edge_high=edge_right,
+        known_count=None if known_size is None else int(known_size[0]),
     )
     rows = axis(
         "rows",
@@ -2027,13 +2217,18 @@ def measure_grid(
         rect_high=bottom,
         edge_low=edge_top,
         edge_high=edge_bottom,
+        known_count=None if known_size is None else int(known_size[1]),
     )
-    if texture_sizes:
+    sizes = [(int(w), int(h)) for w, h in (texture_sizes or ())]
+    if known_size is not None and (int(known_size[0]), int(known_size[1])) not in sizes:
+        sizes.append((int(known_size[0]), int(known_size[1])))
+    if sizes:
         columns, rows, snapped = snap_to_texture_sizes(
             columns,
             rows,
-            texture_sizes,
+            sizes,
             (edge_left, edge_top, edge_right, edge_bottom),
+            tolerance_texels=_KNOWN_COUNT_SNAP_TEXELS,
         )
         if snapped is not None:
             LOGGER.info(
@@ -2080,5 +2275,6 @@ __all__ = [
     "locate_stamps",
     "measure_scout",
     "refine_pitch",
+    "rescale_to_known_count",
     "stamp_diff",
 ]

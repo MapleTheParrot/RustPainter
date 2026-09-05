@@ -12,6 +12,7 @@ from app.cursor_map import (
     SweepError,
     attribute_sweep,
     check_lattice,
+    extend_to_edges,
     grid_from_tables,
     lane_offsets,
     lattice_targets,
@@ -31,13 +32,29 @@ def _simulate_sweep(
     other: int = 40,
     jitter=None,
     anchor: int | None = None,
+    drops=frozenset(),
+    straddle=None,
 ):
-    """The alpha plane of a sign swept along one axis, one texel per press."""
+    """The alpha plane of a sign swept along one axis, one texel per press.
+
+    ``drops`` are positions whose press the game dropped; ``straddle`` maps
+    a lane to the position from which its presses land one line further
+    across - the sheared cursor map carrying a lane over a texel-row
+    boundary part-way along the sign.
+    """
 
     shape = (other, count) if along_x else (count, other)
     alpha = np.zeros(shape, dtype=int)
     lane_lines = [5 + 3 * k for k in range(lanes + 1)]
-    presses = [(position, lane_lines[i % lanes]) for i, position in enumerate(positions)]
+    presses = []
+    for i, position in enumerate(positions):
+        if position in drops:
+            continue
+        lane = i % lanes
+        line = lane_lines[lane]
+        if straddle and lane in straddle and position >= straddle[lane]:
+            line += 1
+        presses.append((position, line))
     if anchor is not None:
         presses.append((anchor, lane_lines[lanes]))
     for position, line in presses:
@@ -170,3 +187,122 @@ def test_lanes_sit_apart_in_the_middle_of_the_sign() -> None:
     assert offsets[0] == round(909 * 0.3)
     assert all(b - a >= 8 for a, b in zip(offsets, offsets[1:]))
     assert offsets[-1] < 909
+
+
+def _expected_texel(position, origin, pitch, count, jitter=None):
+    shift = jitter(position) if jitter else 0.0
+    texel = math.floor((position + shift - origin) / pitch)
+    return texel if 0 <= texel < count else None
+
+
+def test_straddling_lanes_and_dropped_presses_are_read_exactly() -> None:
+    """Live on the XXL sign: the sheared map carries a lane over a texel-row
+    boundary, so its presses paint two adjacent rows, and the game drops the
+    odd press.  Read as two lanes and an unbroken press order, the sweep
+    fitted a lattice a stride off and called the edge columns unreachable;
+    the lane is one lane, and a dropped press is a step in the pairing."""
+
+    origin, pitch, count = 235.379, 1.77312, 1024
+    left, width = 236, 1810
+    positions = sweep_positions(left, width, 8)
+    anchor = left + width // 2
+    rng = np.random.default_rng(7)
+    drops = frozenset(int(p) for p in rng.choice(positions[60:-60], 14, replace=False) if p != anchor)
+    alpha = _simulate_sweep(
+        origin, pitch, count, positions, 8, along_x=True, anchor=anchor,
+        drops=drops, straddle={2: left + 700, 5: left + 1500, 7: left + 20},
+    )
+    table = attribute_sweep(
+        alpha, positions, 8, along_x=True, interior=(left + 40, left + width - 41), anchor=anchor
+    )
+    assert abs(table.pitch - pitch) < 0.002
+    assert abs(table.origin - origin) < 0.5
+    for position, texel in zip(table.positions, table.texels):
+        if position in drops:
+            assert texel is None, position
+        else:
+            assert texel == _expected_texel(position, origin, pitch, count), position
+    # A dropped press leaves its texel unread only when no other pixel stamps it.
+    for texel in table.unreachable:
+        pixels = [p for p in positions if _expected_texel(p, origin, pitch, count) == texel]
+        assert pixels and all(p in drops for p in pixels)
+
+
+def test_a_wavy_map_puts_the_anchor_off_the_fitted_lattice_and_is_still_resolved() -> None:
+    """The cursor map is not a straight line to better than a third of a
+    texel (live: 0.25-0.30 texel residual), so the anchor press can sit on
+    the far side of a boundary from where the lanes' fit predicts it.  The
+    anchor only has to pick between lattices a whole stride apart; it must
+    not be refused for a sub-texel disagreement (live: "no lattice a stride
+    apart puts the x anchor press at 1135 on texel 512")."""
+
+    origin, pitch, count = 51.7, 2.1142, 1024
+    left, width = 49, 2173
+    positions = sweep_positions(left, width, 8)
+
+    def wave(position):
+        return 0.6 * math.sin(position / 37.0)
+
+    # An anchor pixel the wave carries across a texel boundary.
+    anchor = next(
+        p
+        for p in range(left + width // 2, left + width // 2 + 200)
+        if _expected_texel(p, origin, pitch, count, wave) != _expected_texel(p, origin, pitch, count)
+    )
+    alpha = _simulate_sweep(origin, pitch, count, positions, 8, along_x=True, jitter=wave, anchor=anchor)
+    table = attribute_sweep(
+        alpha, positions, 8, along_x=True, interior=(left + 40, left + width - 41), anchor=anchor
+    )
+    assert table.unreachable == ()
+    assert abs(table.origin - origin) < 1.0
+    for position, texel in zip(table.positions, table.texels):
+        assert texel == _expected_texel(position, origin, pitch, count, wave), position
+
+
+def test_lanes_disagreeing_about_a_boundary_pixel_are_reconciled_not_refused() -> None:
+    """On a sheared map each row has the boundary a little elsewhere, so two
+    lanes can read adjacent pixels on texels in the wrong order.  That is
+    one pixel to share out, not a misread export."""
+
+    origin, pitch, count = 100.0, 3.5, 200
+    left, width = 100, 700
+    positions = sweep_positions(left, width, 8)
+    anchor = left + width // 2
+    lane_shift = {k: 0.45 * (k - 3.5) / 3.5 for k in range(8)}  # up to +-0.45 px by lane
+
+    def shear(position):
+        return lane_shift[(position - positions[0]) % 8]
+
+    alpha = _simulate_sweep(origin, pitch, count, positions, 8, along_x=True, jitter=shear, anchor=anchor)
+    table = attribute_sweep(
+        alpha, positions, 8, along_x=True, interior=(left + 40, left + width - 41), anchor=anchor
+    )
+    texels = [t for t in table.texels if t is not None]
+    assert texels == sorted(texels)
+    assert table.unreachable == ()
+    runs = table.runs()
+    assert all(b[0] == a[1] + 1 for a, b in zip(runs, runs[1:]))
+    # Every pixel is on its own texel or the neighbour the shear disputes.
+    for position, texel in zip(table.positions, table.texels):
+        expected = _expected_texel(position, origin, pitch, count, shear)
+        assert texel is None if expected is None else abs(texel - expected) <= 1
+
+
+def test_edge_texels_no_press_reached_are_extrapolated_outward() -> None:
+    table = AxisTable(
+        positions=tuple(range(10, 22)),
+        texels=(None, None, 2, 2, 3, 4, 4, 5, 6, 6, None, None),
+        count=9,
+        pitch=1.7,
+        origin=9.0,
+    )
+    extended, done = extend_to_edges(table)
+    assert done == [0, 1, 7, 8]
+    assert extended.texels == (0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 8)
+    assert extended.unreachable == ()
+    # An interior texel nothing reached is not papered over.
+    table = AxisTable(positions=tuple(range(10, 16)), texels=(0, 1, None, 3, 4, 5), count=6, pitch=1.0, origin=10.0)
+    assert extend_to_edges(table) == (table, [])
+    # Nor are more than two per end.
+    table = AxisTable(positions=tuple(range(10, 20)), texels=(None, None, None, 3, 4, 5, 6, 7, 8, 9), count=10, pitch=1.0, origin=7.0)
+    assert extend_to_edges(table) == (table, [])

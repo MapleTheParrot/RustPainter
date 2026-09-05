@@ -39,6 +39,7 @@ from .cursor_map import (
     SweepError,
     attribute_sweep,
     check_lattice,
+    extend_to_edges,
     fill_in_sweep,
     grid_from_tables,
     lane_line,
@@ -262,6 +263,11 @@ class PaintingTarget:
     cached_drag_rate: float | None = None
     cached_detail_size: float | None = None
     cached_dab_sweep: bool = False
+    # The sign's texture size (columns, rows) from the catalog entry the
+    # profile was made for.  The grid probe measures the sign for itself;
+    # this is what it holds the count to when its ladder miscounts, which
+    # a fine-pitch sign has done by tens of texels.
+    texture_size: tuple[int, int] | None = None
 
     @classmethod
     def from_profile(cls, profile: object) -> "PaintingTarget":
@@ -298,6 +304,18 @@ class PaintingTarget:
                 )
             except (TypeError, ValueError):
                 LOGGER.warning("The profile's stored bare-sign colour is invalid")
+        size_value = (
+            metadata.get("sign_texture_size") if isinstance(metadata, Mapping) else None
+        )
+        texture_size = None
+        if isinstance(size_value, (list, tuple)) and len(size_value) == 2:
+            try:
+                texture_size = (int(size_value[0]), int(size_value[1]))
+            except (TypeError, ValueError):
+                LOGGER.warning("The profile's stored sign texture size is invalid")
+            else:
+                if texture_size[0] < 2 or texture_size[1] < 2:
+                    texture_size = None
         grid_value = metadata.get("texel_grid") if isinstance(metadata, Mapping) else None
         texel_grid = None
         if isinstance(grid_value, Mapping):
@@ -340,6 +358,7 @@ class PaintingTarget:
             cached_drag_rate=cached_number("dragTexelsPerSecond", 1.0, 10000.0),
             cached_detail_size=cached_number("detailSize", BRUSH_SIZE_MIN, BRUSH_SIZE_MAX),
             cached_dab_sweep=bool(performance.get("dabSweep", False)),
+            texture_size=texture_size,
         )
 
 
@@ -780,6 +799,10 @@ class _Job:
     # start offset all speak in the plan's own strokes.
     stroke_origins: tuple[int, ...] | None = None
     original_total: int | None = None
+    # The texture's (columns, rows) as Rust's export showed it, once any
+    # export was read on this job.  Texel-exact, so the grid probe holds
+    # its count to it when its ladder disagrees.
+    export_size: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1305,6 +1328,7 @@ class Painter:
                     sleep=lambda s: self._interruptible_sleep(s, epoch=epoch, check_focus=True)
                 )
             if export is not None:
+                job.export_size = (export.columns, export.rows)
                 return export
             LOGGER.warning(
                 "No export appeared for %s (click %d of %d)",
@@ -3273,6 +3297,23 @@ class Painter:
         x_table, y_table = tables
         for name, table in (("column", x_table), ("row", y_table)):
             if table.unreachable:
+                # A frame drawn over the texture's edge can leave its first
+                # or last texel with no pixel that stamps it; those are
+                # aimed one pixel out from their neighbour and left to
+                # verification.
+                table, extrapolated = extend_to_edges(table)
+                if extrapolated:
+                    LOGGER.warning(
+                        "%s %s of this sign answered to no press (the frame likely "
+                        "covers them); aiming them one pixel beyond their neighbour",
+                        f"{name}{'s' if len(extrapolated) != 1 else ''}",
+                        extrapolated,
+                    )
+                    if name == "column":
+                        x_table = table
+                    else:
+                        y_table = table
+            if table.unreachable:
                 # A structural limit of the screen geometry: some texels
                 # have no whole pixel that stamps them.  Refusing beats
                 # painting a sign with holes nothing can fill.
@@ -3582,6 +3623,11 @@ class Painter:
             if model is not None
             else 6.0
         )
+        # What the texture's size is already known to be: Rust's export of
+        # it, if the sweep read one before giving up, else the sign the
+        # profile names.  A ladder that miscounts it by tens of texels
+        # (live, twice on the XXL ornate frame) is re-placed on it.
+        known_size = job.export_size or target.texture_size
         grid = measure_grid(
             canvas,
             stamp_batch,
@@ -3589,6 +3635,8 @@ class Painter:
             stamp_hint=stamp_hint,
             edges=edges,
             texture_sizes=SIGN_TEXTURE_SIZES,
+            known_size=known_size,
+            known_exact=job.export_size is not None,
         )
         if not grid.agrees_with(canvas):
             raise ValueError(

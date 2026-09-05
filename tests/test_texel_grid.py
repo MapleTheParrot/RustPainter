@@ -148,7 +148,7 @@ class SimulatedSign:
         return Image.fromarray(np.clip(np.rint(image), 0, 255).astype(np.uint8), "RGB")
 
 
-def _probe(sign: SimulatedSign, canvas: ScreenRect, *, with_edges: bool = True):
+def _probe(sign: SimulatedSign, canvas: ScreenRect, *, with_edges: bool = True, **grid_kwargs):
     colors = [(200, 30, 160), (30, 200, 60), (40, 90, 230), (240, 180, 20)]
     batches = {"count": 0}
 
@@ -179,7 +179,7 @@ def _probe(sign: SimulatedSign, canvas: ScreenRect, *, with_edges: bool = True):
         edges = tuple(None if e is None else e + (wide.left if i % 2 == 0 else wide.top) for i, e in enumerate(found))
     pitch_hint = canvas.height / 300.0
     return measure_grid(
-        canvas, stamp_batch, pitch_hint=pitch_hint, stamp_hint=pitch_hint, edges=edges
+        canvas, stamp_batch, pitch_hint=pitch_hint, stamp_hint=pitch_hint, edges=edges, **grid_kwargs
     )
 
 
@@ -407,3 +407,60 @@ def test_the_aim_audit_corrects_dpi_quantized_aims() -> None:
     audited = audit_cursor_map(grid, stamp_batch, canvas)
     assert wrong_columns(audited) == 0
     assert wrong_rows(audited) == 0
+
+
+def _skew_the_ladder(monkeypatch, factor: float) -> None:
+    """Make the ladder report a pitch ``factor`` off - what the live XXL probe
+    did twice (978 and 906 texels counted on a 1024-wide sign)."""
+
+    from dataclasses import replace
+
+    from app import texel_grid
+
+    real = texel_grid.refine_pitch
+
+    def skewed(base, rungs, coarse):
+        ladder = real(base, rungs, coarse)
+        return replace(ladder, pitch=ladder.pitch * factor)
+
+    monkeypatch.setattr(texel_grid, "refine_pitch", skewed)
+
+
+def test_a_ladder_that_miscounts_is_re_placed_on_the_known_texture_size(monkeypatch, caplog) -> None:
+    _skew_the_ladder(monkeypatch, 1.047)
+    sign = SimulatedSign(320, 320, origin=(286.3, 135.7), pitch=(4.4125, 4.3906))
+    canvas = ScreenRect(284, 134, 1417, 1409)
+    with caplog.at_level("WARNING", logger="rust_painter.texel_grid"):
+        grid = _probe(sign, canvas, known_size=(320, 320))
+    assert (grid.columns, grid.rows) == (320, 320)
+    assert abs(grid.pitch_x - 4.4125) < 0.01
+    assert abs(grid.pitch_y - 4.3906) < 0.01
+    assert abs(grid.origin_x - 286.3) < 1.0
+    assert abs(grid.origin_y - 135.7) < 1.0
+    assert "re-placing the lattice" in caplog.text
+    _assert_aim_lands(sign, grid)
+
+
+def test_a_catalog_size_too_far_from_the_measurement_is_not_forced(monkeypatch, caplog) -> None:
+    _skew_the_ladder(monkeypatch, 1.047)
+    sign = SimulatedSign(320, 320, origin=(286.3, 135.7), pitch=(4.4125, 4.3906))
+    canvas = ScreenRect(284, 134, 1417, 1409)
+    with caplog.at_level("WARNING", logger="rust_painter.texel_grid"):
+        grid = _probe(sign, canvas, known_size=(160, 160))
+    assert grid.columns != 160 and grid.rows != 160
+    assert "too far apart to be the same sign" in caplog.text
+    # ...unless the size came from the sign's own export, which cannot be wrong.
+    sign = SimulatedSign(320, 320, origin=(286.3, 135.7), pitch=(4.4125, 4.3906))
+    with caplog.at_level("WARNING", logger="rust_painter.texel_grid"):
+        grid = _probe(sign, canvas, known_size=(320, 320), known_exact=True)
+    assert (grid.columns, grid.rows) == (320, 320)
+    _assert_aim_lands(sign, grid)
+
+
+def test_an_honest_ladder_is_left_alone_by_a_known_size() -> None:
+    sign = SimulatedSign(320, 320, origin=(286.3, 135.7), pitch=(4.4125, 4.3906))
+    canvas = ScreenRect(284, 134, 1417, 1409)
+    grid = _probe(sign, canvas, known_size=(320, 320))
+    assert (grid.columns, grid.rows) == (320, 320)
+    assert abs(grid.pitch_x - 4.4125) < 0.002
+    _assert_aim_lands(sign, grid)
