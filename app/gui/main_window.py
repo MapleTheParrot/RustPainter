@@ -3725,12 +3725,59 @@ class MainWindow(QMainWindow):
                 self._schedule_settings_save()
             except Exception:
                 LOGGER.exception("Could not apply the session's stored settings")
+        stale = self._stale_full_resolution_of(record)
+        if stale is not None:
+            # Max means one cell per texel, and the sign has been measured at
+            # a different texel count since this plan was made (live: a
+            # 906x491 plan from a miscounted grid, against a sign measured
+            # 1024x512 since).  Rebuilt at the stored size the plan would be
+            # resumable and wrong - stretched over the sign with a texel row
+            # bare every two dozen - so Max re-reads the sign instead, and
+            # the session's stroke numbers no longer apply.
+            self._update_quality_dimensions()
+            LOGGER.warning(
+                "Session %s was planned at %dx%d cells but the sign holds %dx%d "
+                "texels; re-planned at the sign's resolution, so its strokes "
+                "cannot be resumed",
+                image_path.name,
+                record.plan_width,
+                record.plan_height,
+                stale[0],
+                stale[1],
+            )
         self.load_image(image_path)
-        self.statusBar().showMessage(
-            f"Opened session {image_path.name} — the resume offer returns "
-            "when its plan is rebuilt.",
-            8000,
-        )
+        if stale is not None:
+            self.statusBar().showMessage(
+                f"Session {image_path.name} was planned at {record.plan_width}×"
+                f"{record.plan_height} cells, but this sign holds {stale[0]}×"
+                f"{stale[1]} texels — painted stretched it leaves rows bare.  "
+                "Re-planned at the sign's own resolution; its strokes cannot "
+                "be resumed, so clear the sign and start a fresh job.",
+                15000,
+            )
+        else:
+            self.statusBar().showMessage(
+                f"Opened session {image_path.name} — the resume offer returns "
+                "when its plan is rebuilt.",
+                8000,
+            )
+
+    def _stale_full_resolution_of(self, record: ResumeRecord) -> tuple[int, int] | None:
+        """The sign's texel count when a Max-planned session no longer matches it.
+
+        Only a measured count qualifies: an unmeasured sign's Max is its
+        screen-pixel grid, which a re-dragged rectangle changes without the
+        sign having changed, and such a session is still worth resuming.
+        """
+
+        if self.quality_combo.currentText() != MAX_QUALITY_PRESET:
+            return None
+        if record.plan_width <= 0 or record.plan_height <= 0:
+            return None
+        full = self._sign_resolution_cap()
+        if full is None or (record.plan_width, record.plan_height) == full:
+            return None
+        return full
 
     def _build_settings_page(self) -> QWidget:
         content = QWidget()
@@ -5365,9 +5412,11 @@ class MainWindow(QMainWindow):
     def _sign_resolution_cap_source(self) -> str:
         """Where the cap comes from: grid, catalog, table, brush, or nothing."""
 
-        if self._texel_grid() is not None:
+        grid = self._texel_grid()
+        catalog_size = self._catalog_texture_size()
+        if grid is not None and self._grid_counts_the_catalogued_sign(grid, catalog_size):
             return "grid"
-        if self._catalog_texture_size() is not None:
+        if catalog_size is not None:
             return "catalog"
         model = self._brush_size_model()
         if model is None:
@@ -5408,25 +5457,13 @@ class MainWindow(QMainWindow):
         """
 
         grid = self._texel_grid()
-        if grid is not None:
-            # Counted on the sign itself, texel by texel - but a probe on a
-            # fine sign can still miss a frame-covered edge texel or, on a
-            # stored grid from an older build, miscount outright (a 1024x512
-            # XXL was stored as 1025x515, and Max planned cells that fought
-            # over texels all run long).  A count within a few texels of the
-            # game's own texture table IS that entry.
-            from app.brush_calibration import SIGN_TEXTURE_SIZES
-
-            columns, rows = grid.columns, grid.rows
-            for width, height in SIGN_TEXTURE_SIZES:
-                if abs(columns - width) <= 5 and abs(rows - height) <= 5:
-                    columns, rows = width, height
-                    break
+        catalog_size = self._catalog_texture_size()
+        if grid is not None and self._grid_counts_the_catalogued_sign(grid, catalog_size):
+            columns, rows = self._snapped_grid_count(grid)
             return (
                 max(8, min(2048, columns)),
                 max(8, min(2048, rows)),
             )
-        catalog_size = self._catalog_texture_size()
         if catalog_size is not None:
             # MeshPaintableSource declares this size in the game's prefab. It
             # is a stronger preview ceiling than a brush inference and does
@@ -5471,6 +5508,47 @@ class MainWindow(QMainWindow):
             width = canonical_texture_rows(height * aspect)
         width = max(8, min(2048, width))
         return width, height
+
+    @staticmethod
+    def _snapped_grid_count(grid: Any) -> tuple[int, int]:
+        """The grid's texel count, snapped to Rust's texture table when close.
+
+        Counted on the sign itself, texel by texel - but a probe on a fine
+        sign can still miss a frame-covered edge texel or, on a stored grid
+        from an older build, miscount by a few (a 1024x512 XXL was stored
+        as 1025x515, and Max planned cells that fought over texels all run
+        long).  A count within a few texels of the game's own texture table
+        IS that entry.
+        """
+
+        from app.brush_calibration import SIGN_TEXTURE_SIZES
+
+        columns, rows = grid.columns, grid.rows
+        for width, height in SIGN_TEXTURE_SIZES:
+            if abs(columns - width) <= 5 and abs(rows - height) <= 5:
+                return width, height
+        return columns, rows
+
+    def _grid_counts_the_catalogued_sign(
+        self, grid: Any, catalog_size: tuple[int, int] | None
+    ) -> bool:
+        """Whether a stored grid can be believed about this sign's texel count.
+
+        Rust's prefab declares the texture the profile's sign paints on, and
+        a grid counted by stamping can miscount it by more than the table
+        snap forgives: live, a 1024x512 ornate frame was stored as 906x491
+        after a staircase read a wrong pitch, Max planned 906x491 cells, and
+        the job - which measured 1024x512 again - stretched them over the
+        sign and left a texel row bare every two dozen.  Against a known
+        prefab, only a grid that agrees with it is a measurement of it; a
+        map swept pixel by pixel from the game's own export is exact and is
+        believed even where it contradicts the catalogue (the profile names
+        the wrong sign).  With no catalogued size, the grid is all there is.
+        """
+
+        if catalog_size is None or grid.swept:
+            return True
+        return self._snapped_grid_count(grid) == tuple(catalog_size)
 
     def _screen_resolution_cap(self) -> tuple[int, int] | None:
         """The finest grid an unmeasured sign can usefully be painted on.

@@ -1704,6 +1704,10 @@ class Painter:
                     self._prepare_resumed_sign(job)
                 else:
                     self._calibrate_brush_for_plan(job)
+                # A resumed or sizing-off job adopts the profile's stored grid
+                # without stamping anything, so this is its first chance to
+                # find that the plan was made for a differently sized sign.
+                self._refuse_mismatched_plan(job, clear=False)
                 self._update_progress_state(
                     PainterState.RUNNING, "Painting", phase="paint"
                 )
@@ -2341,6 +2345,7 @@ class Painter:
                             stored.columns,
                             stored.rows,
                         )
+                self._refuse_mismatched_plan(job, clear=True)
                 self._probe_press_hold(job)
                 self._probe_stroke_gap(job)
                 self._probe_dab_size(job)
@@ -3386,6 +3391,102 @@ class Painter:
                 list(job.unreachable_columns),
                 list(job.unreachable_rows),
             )
+
+    # A plan a texel or two off the measured grid is laid one-to-one on it
+    # (see _aiming); any wider disagreement stretches the plan to the grid.
+    _PLAN_GRID_SLOP_TEXELS = 2
+    # Stretching only works when each cell is at least this many texels
+    # across, so the brush sized for the cell covers the texels between
+    # neighbouring cells.  Below it the one-cell brush is Rust's one-texel
+    # brush (Size 1.1 typed for a 1.04-texel cell, live) and the texels the
+    # cells skip stay bare: a 906x491 plan on a 1024x512 XXL left 21 texel
+    # rows unpainted in streaks across the whole picture, and the export
+    # verifier, seeing a plan of another size, could not repair them.
+    _STRETCH_MIN_TEXELS_PER_CELL = 1.2
+
+    def _plan_grid_mismatch(self, job: _Job) -> str | None:
+        """Why the plan cannot go down on the grid this job paints on, if not.
+
+        The plan and grid agree exactly when both come from the sign's own
+        texel count, and a coarser plan (a lower quality preset) stretches
+        cleanly because its brush covers whole texels.  What cannot be
+        painted is a plan that is nearly the grid's size and not quite: it
+        was made at a texel count this sign no longer has - a stored grid
+        that miscounted, since corrected, or a session planned before the
+        sign was measured - and neither one-to-one nor stretched does it
+        cover the texels.
+        """
+
+        grid = job.texel_grid
+        if grid is None or not grid.agrees_with(job.target.canvas):
+            return None
+        plan = job.plan
+        slop = self._PLAN_GRID_SLOP_TEXELS
+        if (
+            abs(plan.width - grid.columns) <= slop
+            and abs(plan.height - grid.rows) <= slop
+        ):
+            return None
+        floor = self._STRETCH_MIN_TEXELS_PER_CELL
+        fine_axes = [
+            name
+            for name, cells, texels in (
+                ("columns", plan.width, grid.columns),
+                ("rows", plan.height, grid.rows),
+            )
+            if abs(cells - texels) > slop and texels / cells < floor
+        ]
+        if not fine_axes:
+            return None
+        stored = job.target.texel_grid
+        if stored is not None and (stored.columns, stored.rows) == (plan.width, plan.height):
+            made_for = (
+                f"It was planned at the {plan.width}x{plan.height} texels an "
+                "earlier job counted on this sign, a count this measurement "
+                "has corrected."
+            )
+        else:
+            made_for = "It was planned for a sign of a different texel count."
+        painted = (
+            "nothing more was painted; the strokes already on the sign were "
+            "laid out stretched the same way"
+            if job.start_stroke > 0
+            else "no artwork was painted"
+        )
+        fix = (
+            "Re-plan the picture (Max quality picks the sign's own resolution), "
+            "clear the sign and start a fresh job."
+            if job.start_stroke > 0
+            else "Re-plan the picture (Max quality picks the sign's own "
+            "resolution) and start again."
+        )
+        return (
+            f"The plan is {plan.width}x{plan.height} cells but this sign has "
+            f"{grid.columns}x{grid.rows} texels; {painted}. Stretched to fit, "
+            f"its cells are {grid.columns / plan.width:.2f} x "
+            f"{grid.rows / plan.height:.2f} texels, and the one-texel brush "
+            f"leaves the {' and '.join(fine_axes)} in between bare. {made_for} {fix}"
+        )
+
+    def _refuse_mismatched_plan(self, job: _Job, *, clear: bool) -> None:
+        """Stop, before any artwork, a plan the grid cannot carry whole.
+
+        ``clear`` wipes the probe strokes a fresh job has stamped so far; a
+        resumed job's sign carries artwork and is left alone.
+        """
+
+        reason = self._plan_grid_mismatch(job)
+        if reason is None:
+            return
+        LOGGER.error("%s", reason)
+        if clear:
+            try:
+                self._clear_canvas(job, quiet=True)
+            except (_RetryAction, _AbortRequested):
+                raise
+            except Exception:
+                LOGGER.exception("The probe strokes could not be cleared")
+        raise RuntimeError(reason)
 
     @property
     def executed_plan(self) -> PaintPlan | None:
@@ -4652,8 +4753,8 @@ class Painter:
             # scale 1026/1025 displaced fine detail across the whole sign).
             if (plan.width, plan.height) != (grid.columns, grid.rows):
                 if (
-                    abs(plan.width - grid.columns) <= 2
-                    and abs(plan.height - grid.rows) <= 2
+                    abs(plan.width - grid.columns) <= self._PLAN_GRID_SLOP_TEXELS
+                    and abs(plan.height - grid.rows) <= self._PLAN_GRID_SLOP_TEXELS
                 ):
                     scale_u = 1.0
                     scale_v = 1.0
@@ -4669,14 +4770,19 @@ class Painter:
                 else:
                     scale_u = grid.columns / plan.width
                     scale_v = grid.rows / plan.height
-                    LOGGER.warning(
-                        "Plan is %dx%d but the measured grid is %dx%d: "
-                        "stretching to fit - detail will land off its texels; "
-                        "re-plan at the measured size",
+                    # A coarser plan than the sign resolves (a lower quality
+                    # preset): each cell covers whole texels and the brush is
+                    # sized to it.  A plan too close to the grid to stretch
+                    # was refused before this (see _plan_grid_mismatch).
+                    LOGGER.info(
+                        "Plan is %dx%d on a measured grid of %dx%d: each cell "
+                        "covers %.2f x %.2f texels",
                         plan.width,
                         plan.height,
                         grid.columns,
                         grid.rows,
+                        scale_u,
+                        scale_v,
                     )
             else:
                 scale_u = 1.0

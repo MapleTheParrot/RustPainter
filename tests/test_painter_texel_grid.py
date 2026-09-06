@@ -1825,3 +1825,165 @@ def test_the_target_reads_the_profiles_sign_texture_size() -> None:
     assert PaintingTarget.from_profile(profile).texture_size is None
     profile.metadata["sign_texture_size"] = [1, 512]
     assert PaintingTarget.from_profile(profile).texture_size is None
+
+
+def test_a_plan_nearly_the_signs_size_is_refused_before_any_artwork() -> None:
+    """Live on the XXL ornate frame: a 906x491 plan, made at a grid an earlier
+    job had miscounted, met a job that measured 1024x512.  Stretched to fit,
+    every stroke was still one texel tall, so a texel row went bare every two
+    dozen and the picture came out in horizontal streaks.  The job now stops
+    as soon as the grid is settled - before the timing probes and before any
+    artwork - wipes its probe strokes and says what to do."""
+
+    controller = MockInputController()
+    controller.emits_real_input = True  # type: ignore[misc]
+    profile = _profile()
+    sign = ReplayingTexelSign(
+        controller,
+        profile,
+        columns=128,
+        rows=64,
+        origin=(99.4, 100.8),
+        pitch=(5.02, 5.01),
+        cursor_shift=(1.3, -0.7),
+    )
+    painter = _impatient(Painter(controller, screen_capture=sign.capture))
+    # 113x61 cells on 128x64 texels: 1.13 x 1.05 texels a cell.
+    plan = PaintPlan(
+        113,
+        61,
+        (
+            ColorGroup((40, 80, 160), (Stroke(10, 10, 30, 10), Stroke(0, 0, 0, 0)), 1),
+            ColorGroup((200, 40, 40), (Stroke(60, 40, 60, 40), Stroke(112, 60, 112, 60)), 1),
+        ),
+    )
+
+    assert painter.start(plan, profile, _settings())
+    assert painter.wait(30.0)
+    assert painter.state is PainterState.ERROR, painter.state_reason
+    reason = painter.state_reason or ""
+    assert "113x61" in reason and "128x64" in reason
+    assert "no artwork was painted" in reason
+    assert "Max quality" in reason
+    grid = painter.measured_texel_grid
+    assert grid is not None and (grid.columns, grid.rows) == (128, 64)
+    # The probe strokes were wiped and nothing of the plan went down.
+    sign.capture(profile.canvas)
+    assert set(sign.painted) == set()
+    assert not controller.held_buttons
+
+
+def test_a_resumed_session_planned_at_another_texel_count_is_refused() -> None:
+    """The same stale plan reopened from its session: the resumed job adopts
+    the profile's stored grid without stamping anything, finds the plan was
+    not made for it, and stops before adding a stroke to a sign that is
+    already wrong - rather than stretching the rest of the plan over it."""
+
+    sign_kwargs = dict(
+        columns=128,
+        rows=64,
+        origin=(99.4, 100.8),
+        pitch=(5.02, 5.01),
+        cursor_shift=(1.3, -0.7),
+    )
+    stored = _measure_grid_on(sign_kwargs)
+
+    controller = MockInputController()
+    controller.emits_real_input = True  # type: ignore[misc]
+    profile = _profile()
+    profile.metadata["texel_grid"] = stored
+    sign = ReplayingTexelSign(controller, profile, **sign_kwargs)
+    painter = _impatient(Painter(controller, screen_capture=sign.capture))
+    plan = PaintPlan(
+        113,
+        61,
+        (
+            ColorGroup((40, 80, 160), (Stroke(10, 10, 30, 10), Stroke(0, 0, 0, 0)), 1),
+            ColorGroup((200, 40, 40), (Stroke(60, 40, 60, 40), Stroke(112, 60, 112, 60)), 1),
+        ),
+    )
+
+    assert painter.start(plan, profile, _settings(), start_stroke=2)
+    assert painter.wait(30.0)
+    assert painter.state is PainterState.ERROR, painter.state_reason
+    reason = painter.state_reason or ""
+    assert "113x61" in reason and "128x64" in reason
+    assert "nothing more was painted" in reason
+    assert "fresh job" in reason
+    sign.capture(profile.canvas)
+    assert set(sign.painted) == set()
+    # Neither the clear control nor the Size field was touched on the
+    # half-painted sign.
+    positions = []
+    position = (0, 0)
+    for event in controller.events:
+        if event.kind == "move" and event.x is not None and event.y is not None:
+            position = (event.x, event.y)
+        elif event.kind == "mouse_down":
+            positions.append(position)
+    assert profile.clear_button is not None
+    assert not any(profile.clear_button.contains(*p) for p in positions)
+
+
+def test_only_a_plan_between_one_to_one_and_a_covering_stretch_is_a_mismatch() -> None:
+    """Exact and near-exact plans lay one-to-one; a coarser plan's brush
+    covers whole texels between its cells and stretches cleanly, on one axis
+    or both.  What is refused is the band in between, where cells are finer
+    than the one-texel brush can bridge - and a plan finer than the grid,
+    whose cells fight over texels.  A plan made at the very count the
+    profile stored names that count as the reason."""
+
+    from app.texel_grid import TexelGridModel
+
+    controller = MockInputController()
+    profile = _profile()
+    assert profile.canvas is not None
+    canvas = profile.canvas
+    stored = TexelGridModel(
+        columns=113,
+        rows=61,
+        pitch_x=canvas.width / 113,
+        pitch_y=canvas.height / 61,
+        origin_x=float(canvas.left),
+        origin_y=float(canvas.top),
+    )
+    profile.metadata["texel_grid"] = stored.to_dict()
+    painter = Painter(controller)
+    groups = (ColorGroup((40, 80, 160), (Stroke(0, 0, 0, 0),), 1),)
+    painter.configure(PaintPlan(113, 61, groups), profile, _settings())
+    job = painter._job
+    assert job is not None
+    job.texel_grid = TexelGridModel(
+        columns=128,
+        rows=64,
+        pitch_x=canvas.width / 128,
+        pitch_y=canvas.height / 64,
+        origin_x=float(canvas.left),
+        origin_y=float(canvas.top),
+    )
+
+    reason = painter._plan_grid_mismatch(job)
+    assert reason is not None
+    assert "an earlier job counted on this sign" in reason
+    assert "columns and rows" in reason
+    assert "no artwork was painted" in reason
+    job.start_stroke = 5
+    resumed = painter._plan_grid_mismatch(job)
+    assert resumed is not None and "fresh job" in resumed and "clear the sign" in resumed
+    job.start_stroke = 0
+
+    for size in ((128, 64), (127, 63), (126, 66), (64, 32), (128, 32), (32, 64), (100, 50)):
+        job.plan = PaintPlan(*size, groups)
+        assert painter._plan_grid_mismatch(job) is None, size
+    for size in ((120, 64), (128, 60), (1000 // 8, 67), (140, 70)):
+        job.plan = PaintPlan(*size, groups)
+        mismatch = painter._plan_grid_mismatch(job)
+        assert mismatch is not None, size
+        assert "a sign of a different texel count" in mismatch
+    job.plan = PaintPlan(120, 64, groups)
+    assert "the columns in between bare" in (painter._plan_grid_mismatch(job) or "")
+
+    # Without a grid, or with one that no longer sits on the rectangle, the
+    # rectangle aim is used and there is nothing to compare against.
+    job.texel_grid = None
+    assert painter._plan_grid_mismatch(job) is None

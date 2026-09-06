@@ -1580,6 +1580,8 @@ def test_a_measured_texel_grid_outranks_the_brush_inference(
     from app.texel_grid import TexelGridModel
 
     assert window._current_profile is not None
+    window._current_profile.metadata.pop("sign_texture_size", None)
+    window._current_profile.metadata.pop("sign_catalog_id", None)
     window._current_profile.canvas = ScreenRect(10, 10, 900, 450)
     window._current_profile.metadata["brush_size_model"] = fit_brush_size_model(
         [(size, size / 315.0) for size in (60, 30, 12)]
@@ -5190,3 +5192,126 @@ def test_switching_sessions_stops_a_paused_job_and_keeps_its_place(
     assert painter.aborted == ["switched paint sessions"]
     window._painter = None
     qtbot.waitUntil(lambda: window._image_path == small_path, timeout=5000)
+
+
+def test_a_stored_grid_that_miscounts_the_catalogued_sign_yields_to_the_catalogue(
+    window: MainWindow,
+) -> None:
+    """Live: a staircase probe on the 1024x512 ornate frame locked a wrong
+    pitch and stored 906x491.  Max took the grid's word, planned 906x491
+    cells, and the job - which measured 1024x512 again - stretched them over
+    the sign and left a texel row bare every two dozen.  Rust's prefab says
+    what the texture is; a grid that disagrees with it by more than the
+    table snap forgives is a miscount, not a measurement, and Max plans the
+    catalogued size.  A grid within the snap is that entry and stays the
+    source; with no catalogued size the grid is all there is."""
+
+    from app.texel_grid import TexelGridModel
+
+    assert window._current_profile is not None
+    profile = window._current_profile
+    profile.metadata["sign_texture_size"] = [1024, 512]
+    profile.canvas = ScreenRect(100, 270, 1785, 897)
+
+    def grid(columns: int, rows: int) -> dict:
+        return TexelGridModel(
+            columns=columns,
+            rows=rows,
+            pitch_x=1785 / columns,
+            pitch_y=897 / rows,
+            origin_x=100.0,
+            origin_y=270.0,
+        ).to_dict()
+
+    profile.metadata["texel_grid"] = grid(906, 491)
+    window._refresh_profile_ui()
+    assert window._sign_resolution_cap() == (1024, 512)
+    assert window._sign_resolution_cap_source() == "catalog"
+    window.quality_combo.setCurrentText("Max")
+    assert (window.logical_width_spin.value(), window.logical_height_spin.value()) == (1024, 512)
+    assert "game assets" in window.resolution_cap_panel.toolTip()
+
+    profile.metadata["texel_grid"] = grid(1025, 515)
+    window._refresh_profile_ui()
+    assert window._sign_resolution_cap() == (1024, 512)
+    assert window._sign_resolution_cap_source() == "grid"
+
+    profile.metadata.pop("sign_texture_size")
+    profile.metadata["texel_grid"] = grid(906, 491)
+    window._refresh_profile_ui()
+    assert window._sign_resolution_cap() == (906, 491)
+    assert window._sign_resolution_cap_source() == "grid"
+    assert (window.logical_width_spin.value(), window.logical_height_spin.value()) == (906, 491)
+
+
+def test_opening_a_session_planned_at_a_stale_texel_count_replans_at_the_sign(
+    window: MainWindow, tmp_path: Path, qtbot
+) -> None:
+    """The stale plan's other way back in.  A session is reopened with the
+    picture settings its plan was made with, so its stroke numbers apply -
+    but a Max plan made at a texel count the sign has since been measured
+    not to have would come back resumable and wrong (live: 906x491 rebuilt
+    against a 1024x512 sign and painted stretched, streaks and all).  Max
+    re-reads the sign instead, the record is named as another plan's, and
+    the status bar says why."""
+
+    from app.resume_record import advanced, record_for_job
+
+    assert window._current_profile is not None
+    profile = window._current_profile
+    profile.metadata["sign_texture_size"] = [16, 8]
+    window._refresh_profile_ui()
+    window.quality_combo.setCurrentText("Max")
+    assert (window.logical_width_spin.value(), window.logical_height_spin.value()) == (16, 8)
+
+    source_path = tmp_path / "two-tone.png"
+    source = Image.new("RGB", (16, 8), (50, 180, 90))
+    for x in range(8, 16):
+        for y in range(8):
+            source.putpixel((x, y), (200, 40, 40))
+    source.save(source_path)
+    window.load_image(source_path)
+    qtbot.waitUntil(lambda: window._plan is not None, timeout=5000)
+    assert (window._plan.width, window._plan.height) == (16, 8)
+    record = advanced(
+        record_for_job(
+            window._plan,
+            image_path=source_path,
+            settings=window._settings_document(),
+        ),
+        completed_strokes=3,
+        color_index=1,
+        state="aborted",
+        reason="switched paint sessions",
+    )
+    window._resume_store.save(record)
+
+    # The sign turns out to hold 32x16 texels; another picture is planned in
+    # between, then the session is reopened.
+    profile.metadata["sign_texture_size"] = [32, 16]
+    window._refresh_profile_ui()
+    other_path = tmp_path / "other.png"
+    Image.new("RGB", (8, 8), (30, 60, 200)).save(other_path)
+    window.quality_combo.setCurrentText("Custom")
+    window.logical_width_spin.setValue(8)
+    window.logical_height_spin.setValue(8)
+    window.load_image(other_path)
+    qtbot.waitUntil(
+        lambda: window._plan is not None and window._image_path == other_path, timeout=5000
+    )
+
+    window._open_paint_session(record)
+    qtbot.waitUntil(
+        lambda: window._image_path == source_path
+        and window._plan is not None
+        and (window._plan.width, window._plan.height) == (32, 16),
+        timeout=5000,
+    )
+    assert window.quality_combo.currentText() == MAX_QUALITY_PRESET
+    assert (window.logical_width_spin.value(), window.logical_height_spin.value()) == (32, 16)
+    assert not window.resume_check.isChecked()
+    assert window._resume_start_stroke() == 0
+    assert "planned differently" in window.resume_notice.text()
+    message = window.statusBar().currentMessage()
+    assert "16×8" in message and "32×16" in message
+    assert "cannot be resumed" in message
