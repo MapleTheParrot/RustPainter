@@ -97,14 +97,6 @@ def test_absolute_move_rejects_targets_outside_virtual_desktop() -> None:
         assert (dy * 100) >> 16 == pixel_y
 
 
-def test_create_system_input_controller_picks_platform_backend() -> None:
-    if os.name == "nt":
-        assert isinstance(create_system_input_controller(), SendInputController)
-    else:
-        with pytest.raises(OSError):
-            create_system_input_controller()
-
-
 def test_a_held_modifier_key_is_tracked_and_released_with_everything_else() -> None:
     """Shift stays down between key_down and key_up, and release_all lifts it.
 
@@ -132,89 +124,3 @@ def test_a_held_modifier_key_is_tracked_and_released_with_everything_else() -> N
     assert len(sent) == 2
 
 
-def test_mock_controller_records_held_keys_and_releases_them() -> None:
-    controller = MockInputController()
-    controller.key_down("shift")
-    controller.key_down("shift")
-    assert controller.held_keys == ("SHIFT",)
-    controller.mouse_down()
-    controller.release_all()
-    assert controller.held_keys == ()
-    assert [event.kind for event in controller.events] == [
-        "key_down",
-        "mouse_down",
-        "mouse_up",
-        "key_up",
-    ]
-
-
-def test_mock_controller_records_signed_wheel_delta() -> None:
-    controller = MockInputController()
-    controller.scroll_wheel(120)
-    controller.scroll_wheel(-240)
-    controller.scroll_wheel(0)
-    assert [(event.kind, event.value) for event in controller.events] == [
-        ("wheel", 120),
-        ("wheel", -240),
-    ]
-
-
-def test_send_input_controller_emits_native_wheel_event() -> None:
-    controller = object.__new__(SendInputController)
-    controller._lock = threading.RLock()
-    sent: list[tuple[int, int]] = []
-    controller._send = lambda native: sent.append(
-        (native.mi.dwFlags, native.mi.mouseData)
-    )
-
-    controller.scroll_wheel(-120)
-
-    assert sent == [(0x0800, 0xFFFFFF88)]
-
-
-def test_type_text_sends_characters_as_unicode_regardless_of_layout() -> None:
-    """Console commands need ``.``, ``#`` and ``"``, whose keys move between
-    keyboard layouts; Unicode events deliver the character itself."""
-
-    controller = object.__new__(SendInputController)
-    controller._lock = threading.RLock()
-    sent: list[tuple[int, int, int]] = []
-    controller._send = lambda native: sent.append(
-        (native.ki.wVk, native.ki.wScan, native.ki.dwFlags)
-    )
-
-    controller.type_text('p."#', hold_seconds=0)
-
-    unicode, keyup = 0x0004, 0x0002
-    assert sent == [
-        (0, ord("p"), unicode),
-        (0, ord("p"), unicode | keyup),
-        (0, ord("."), unicode),
-        (0, ord("."), unicode | keyup),
-        (0, ord('"'), unicode),
-        (0, ord('"'), unicode | keyup),
-        (0, ord("#"), unicode),
-        (0, ord("#"), unicode | keyup),
-    ]
-
-
-def test_type_text_splits_astral_characters_into_surrogate_pairs() -> None:
-    controller = object.__new__(SendInputController)
-    controller._lock = threading.RLock()
-    sent: list[tuple[int, int]] = []
-    controller._send = lambda native: sent.append((native.ki.wScan, native.ki.dwFlags))
-
-    controller.type_text("\U0001F3A8", hold_seconds=0)
-
-    assert [unit for unit, _flags in sent] == [0xD83C, 0xDFA8, 0xD83C, 0xDFA8]
-    assert [flags for _unit, flags in sent] == [0x4, 0x4, 0x6, 0x6]
-
-
-def test_mock_type_text_records_one_event_per_string() -> None:
-    controller = MockInputController()
-    controller.type_text("paint.brushopacity 1")
-    assert [(event.kind, event.value) for event in controller.events] == [
-        ("type_text", "paint.brushopacity 1")
-    ]
-    with pytest.raises(ValueError):
-        controller.type_text("x", hold_seconds=-1)

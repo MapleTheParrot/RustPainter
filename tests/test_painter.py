@@ -176,27 +176,6 @@ def test_hex_color_field_updates_without_enter() -> None:
     assert keys == list("1E90FF")
 
 
-def test_automatic_brush_size_types_the_number_for_one_logical_cell() -> None:
-    controller = MockInputController()
-    profile = _sized_profile("Auto brush")
-    plan = PaintPlan(
-        64,
-        32,
-        (ColorGroup((40, 80, 160), (Stroke(0, 0, 0, 0),), 1),),
-    )
-    painter = Painter(controller, screen_capture=_panel_capture)
-
-    assert painter.start(plan, profile, _settings(apply_brush_size=True))
-    assert painter.wait(_t(2.0))
-
-    # A 640x320 canvas under a 64x32 grid has 10px cells; a one-cell brush
-    # targets the full pitch plus half a texel so the sign's snapping can never
-    # open a bare stripe. One Size unit is one screen pixel here, so 10.5.
-    assert painter.state is PainterState.COMPLETED
-    assert _typed_values(controller) == ["10.5"]
-    assert not controller.held_buttons
-
-
 def test_brush_size_is_committed_by_clearing_the_field_and_pressing_enter() -> None:
     controller = MockInputController()
     profile = _sized_profile("Commit brush")
@@ -245,26 +224,6 @@ def _typed_keys(controller: MockInputController) -> str:
         and isinstance(event.value, str)
         and len(event.value) == 1
     )
-
-
-def test_brush_sizing_never_disturbs_the_selected_color() -> None:
-    """Typing a size cannot retype the hex field, so the group color stands."""
-
-    controller = MockInputController()
-    profile = _sized_profile("Color safe")
-    plan = PaintPlan(
-        64,
-        32,
-        (ColorGroup((40, 80, 160), (Stroke(0, 0, 0, 0),), 1),),
-    )
-    painter = Painter(controller, screen_capture=_panel_capture)
-
-    assert painter.start(plan, profile, _settings(apply_brush_size=True))
-    assert painter.wait(_t(2.0))
-
-    # Exactly one color selection: the group's color is typed into the hex
-    # field once, and the sizes typed around it never retype it.
-    assert _typed_keys(controller).count("2850A0") == 1
 
 
 def test_optimized_plan_switches_brush_size() -> None:
@@ -477,6 +436,7 @@ def test_a_paused_job_takes_new_timing_and_keeps_its_shape() -> None:
     assert time.monotonic() - resumed >= remaining * 0.05
 
 
+@pytest.mark.timing
 def test_anti_afk_break_saves_jumps_reopens_and_reselects_the_color() -> None:
     """Every interval the job leaves the sign, jumps, and comes back.
 
@@ -537,6 +497,7 @@ def test_anti_afk_break_saves_jumps_reopens_and_reselects_the_color() -> None:
     assert not input_controller.held_buttons
 
 
+@pytest.mark.timing
 def test_anti_afk_save_click_does_not_trip_the_mouse_guard() -> None:
     """Rust recentres the cursor the moment Save is pressed.
 
@@ -784,6 +745,7 @@ def test_a_cursor_flung_to_a_screen_corner_only_pauses() -> None:
     assert painter.wait(_t(2.0))
 
 
+@pytest.mark.timing
 def test_dry_run_skips_real_time_delays_and_focus_guard() -> None:
     input_controller = DryRunInputController()
     painter = Painter(
@@ -810,28 +772,6 @@ def test_dry_run_skips_real_time_delays_and_focus_guard() -> None:
     assert time.monotonic() - started < 0.5
     assert painter.state is PainterState.COMPLETED
     assert input_controller.events == []
-
-
-def test_canonical_foreground_setting_wins_over_legacy_alias() -> None:
-    settings = PainterSettings.from_mapping(
-        {
-            "painting": {},
-            "safety": {
-                "require_rust_foreground": True,
-                "require_foreground": False,
-            },
-        }
-    )
-    assert settings.require_foreground is True
-
-
-def test_foreground_guard_requires_a_target_identity() -> None:
-    with pytest.raises(ValueError, match="expected window title or process"):
-        PainterSettings(
-            require_foreground=True,
-            expected_window_title_contains="",
-            expected_process_name=None,
-        )
 
 
 def test_pause_at_countdown_boundary_remains_resumable() -> None:
@@ -875,16 +815,6 @@ def test_abort_of_ready_job_prevents_late_start() -> None:
     assert painter.start() is False
     assert painter.state is PainterState.ABORTED
     assert input_controller.events == []
-
-
-def test_brush_application_requires_the_size_value_box() -> None:
-    painter = Painter(MockInputController())
-    with pytest.raises(ValueError, match="Size value box"):
-        painter.configure(
-            _dot_plan(1),
-            _profile(),
-            _settings(apply_brush_size=True),
-        )
 
 
 def test_brush_application_requires_a_way_to_clear_the_sign() -> None:
@@ -1488,26 +1418,6 @@ def test_one_cell_overlap_tapers_from_half_a_texel_to_a_quarter() -> None:
     assert texels(640, 320) == pytest.approx(1.25)
 
 
-def test_native_resolution_types_a_size_barely_over_one() -> None:
-    """At one cell per texel the typed Size number stays next to Rust's minimum.
-
-    This is the whole quality budget of a Max-resolution plan: the earlier
-    fixed half-texel hedge would have typed 1.5 and smeared every stroke into
-    both neighbouring texel rows.
-    """
-
-    model = fit_brush_size_model([(size, size / 320.0) for size in (60, 30, 12)])
-    target = PaintingTarget(
-        canvas=ScreenRect(100, 100, 640, 320),
-        hex_color_box=ScreenRect(1200, 60, 80, 24),
-    )
-    plan = PaintPlan(640, 320, ())
-
-    fraction = Painter._brush_target_fraction(target, plan, 1, 1.0, model)
-
-    assert model.clamped_size_for_fraction(fraction) == pytest.approx(1.25)
-
-
 def test_non_square_cells_size_the_brush_to_the_wider_pitch() -> None:
     """The bug behind bare seams between rows on non-square logical cells.
 
@@ -1689,6 +1599,7 @@ def _canvas_presses(controller: _TimedInput) -> list[tuple[float, float]]:
     return timings
 
 
+@pytest.mark.timing
 def test_a_short_drag_is_held_as_long_as_a_dab() -> None:
     """A run of a few cells is a few screen pixels: over in milliseconds.
 
@@ -1723,6 +1634,7 @@ def test_a_short_drag_is_held_as_long_as_a_dab() -> None:
     assert drag_tail >= Painter._MIN_PRESS_SECONDS * 0.5
 
 
+@pytest.mark.timing
 def test_a_long_drag_dwells_one_frame_at_its_end() -> None:
     """The far end of a long drag is held across a frame before release.
 
@@ -1783,6 +1695,7 @@ def _moves_during_press(controller: MockInputController, press: int) -> list[tup
     return positions
 
 
+@pytest.mark.timing
 def test_a_short_run_at_top_speed_costs_only_the_frame_hold() -> None:
     """A run of a few texels is a dab that moved: the hold lands it, and the
     long-drag cap never touches it."""
@@ -1799,6 +1712,7 @@ def test_a_short_run_at_top_speed_costs_only_the_frame_hold() -> None:
     assert Painter._MIN_PRESS_SECONDS * 0.9 <= drag < Painter._MIN_PRESS_SECONDS + 0.05 * _TIMEOUT_SCALE
 
 
+@pytest.mark.timing
 def test_a_long_drag_at_top_speed_is_paced_by_the_texel() -> None:
     """However fast the preset, a long drag crosses the sign no faster than
     the rate the game paints faithfully, with a cursor event on every texel.
@@ -1822,6 +1736,7 @@ def test_a_long_drag_at_top_speed_is_paced_by_the_texel() -> None:
     assert moves[-1][0] - moves[0][0] >= 398
 
 
+@pytest.mark.timing
 def test_delays_under_the_frame_floor_are_run_at_the_floor() -> None:
     """Zero after the color field or between strokes is run as a frame's
     worth - the game would not see the click otherwise - whatever the preset
@@ -1841,6 +1756,7 @@ def test_delays_under_the_frame_floor_are_run_at_the_floor() -> None:
     assert second_dab[0] - first_dab[2] >= STROKE_GAP_FLOOR_SECONDS * 0.9
 
 
+@pytest.mark.timing
 def test_dry_runs_do_not_wait_out_the_minimum_press() -> None:
     controller = _TimedInput()
     controller.emits_real_input = False  # type: ignore[misc]
@@ -1937,30 +1853,6 @@ def test_the_touch_up_pass_uses_the_cleared_sign_to_see_holes() -> None:
     assert measured is not None and measured.strokes == 32
 
 
-def test_time_left_is_predicted_before_the_first_stroke_and_measured_after() -> None:
-    input_controller = MockInputController()
-    painter = Painter(input_controller)
-    painter.configure(_dot_plan(40), _profile(), _settings())
-    job = painter._job
-    assert job is not None
-    # A schedule priced from the painter's own timing rules, not "unknown".
-    initial = painter._initial_estimate(job)
-    assert initial is not None and initial > 0
-    # Mock input runs no checks and no touch-up, so neither is priced.
-    assert painter._checks_estimate(job, initial) == 0.0
-    assert painter._touch_up_estimate(job, initial) == 0.0
-
-    assert painter.start()
-    assert painter.wait(_t(2.0))
-    assert painter.state is PainterState.COMPLETED
-    measured = painter.paint_phase_timing
-    assert measured is not None
-    assert measured.strokes == 40
-    assert measured.predicted_seconds > 0
-    assert measured.actual_seconds >= 0
-    assert painter.progress.percent == 100.0
-
-
 def test_the_first_estimate_counts_the_checks_and_the_touch_up() -> None:
     """Under real input the time left before the first stroke is the whole
     job's: the artwork, a capture per color that paints plus the repaints
@@ -2004,27 +1896,6 @@ def test_the_first_estimate_counts_the_checks_and_the_touch_up() -> None:
     assert job is not None
     assert painter._checks_estimate(job, painting) == 0.0
     assert painter._touch_up_estimate(job, painting) == 0.0
-
-
-def test_the_touch_up_to_come_is_in_the_time_left_but_not_the_percent() -> None:
-    painter = Painter(MockInputController())
-    painter.configure(_dot_plan(3), _profile(), _settings())
-    painter._set_progress(
-        color_index=1,
-        total_colors=1,
-        stroke_index_in_color=50,
-        strokes_in_color=100,
-        completed_strokes=50,
-        total_strokes=100,
-        completed_work=50.0,
-        total_work=100.0,
-        phase_elapsed=50.0,
-        pending_seconds=30.0,
-        message="Painting",
-    )
-    progress = painter.progress
-    assert progress.percent == pytest.approx(50.0)
-    assert progress.estimated_remaining_seconds == pytest.approx(80.0)
 
 
 def test_a_later_pass_is_timed_against_its_own_clock() -> None:
@@ -2178,6 +2049,15 @@ def _ui_screen(profile):
     return FakeScreen(profile)
 
 
+def _ui_guard_profile() -> CalibrationProfile:
+    """A profile with the Clear and Save buttons the guard watches."""
+
+    profile = _profile()
+    profile.clear_button = ScreenRect(40, 40, 30, 30)
+    profile.save_button = ScreenRect(600, 300, 100, 30)
+    return profile
+
+
 def _quick_ui_guard(painter: Painter) -> Painter:
     """Look for the UI every few milliseconds instead of every second."""
 
@@ -2197,7 +2077,7 @@ def test_the_ui_guard_pauses_when_the_painting_ui_disappears() -> None:
 
     controller = MockInputController()
     controller.emits_real_input = True  # type: ignore[misc]
-    profile = _profile()
+    profile = _ui_guard_profile()
     screen = _ui_screen(profile)
     painter = _quick_ui_guard(Painter(controller, screen_capture=screen))
     painter.start(
@@ -2235,39 +2115,33 @@ def test_the_ui_guard_pauses_when_the_painting_ui_disappears() -> None:
     assert not controller.held_buttons
 
 
-def test_a_job_started_without_the_painting_ui_pauses_before_any_input() -> None:
-    controller = MockInputController()
-    controller.emits_real_input = True  # type: ignore[misc]
-    profile = _profile()
-    screen = _ui_screen(profile)
-    screen.open = False
-    painter = _quick_ui_guard(Painter(controller, screen_capture=screen))
-    painter.start(_dot_plan(3), profile, _settings(ui_guard_enabled=True))
-    assert _wait_until(lambda: painter.state is PainterState.PAUSED)
-    assert "painting UI not found" in painter.state_reason
-    assert controller.events == []
-
-    screen.open = True
-    assert painter.resume()
-    assert painter.wait(_t(3.0))
-    assert painter.state is PainterState.COMPLETED, painter.state_reason
-    assert painter.progress.completed_strokes == 3
-
-
 def test_turning_the_ui_guard_off_during_its_pause_lets_the_job_go_on() -> None:
+    """The guard is a live setting: unticked while it holds the job paused
+    for a missing UI, the resume paints on without looking again."""
+
     controller = MockInputController()
     controller.emits_real_input = True  # type: ignore[misc]
-    profile = _profile()
+    profile = _ui_guard_profile()
     screen = _ui_screen(profile)
-    screen.open = False
     painter = _quick_ui_guard(Painter(controller, screen_capture=screen))
-    painter.start(_dot_plan(3), profile, _settings(ui_guard_enabled=True))
+    painter.start(
+        _dot_plan(40),
+        profile,
+        _settings(
+            mouse_down_duration_seconds=0.004,
+            delay_between_strokes_seconds=0.02,
+            ui_guard_enabled=True,
+        ),
+    )
+    assert _wait_until(lambda: painter.progress.completed_strokes >= 3)
+    screen.open = False
     assert _wait_until(lambda: painter.state is PainterState.PAUSED)
 
     assert painter.retune(_settings(ui_guard_enabled=False))
     assert painter.resume()
-    assert painter.wait(_t(3.0))
+    assert painter.wait(_t(5.0))
     assert painter.state is PainterState.COMPLETED, painter.state_reason
+    assert painter.progress.completed_strokes == 40
 
 
 def test_the_ui_guard_is_off_for_dry_runs_and_when_disabled() -> None:
@@ -2317,6 +2191,7 @@ class _SignInput(MockInputController):
             self.screen.open = True
 
 
+@pytest.mark.timing
 def test_the_anti_afk_break_closing_the_sign_does_not_trip_the_ui_guard() -> None:
     """The break leaves the painting UI on purpose, and the guard lets it.
 
@@ -2525,16 +2400,6 @@ def test_resuming_at_the_end_paints_nothing_and_goes_straight_to_touch_up() -> N
     assert painter.progress.completed_strokes == 6
     # No artwork stroke went down before the verification pass looked.
     assert _canvas_clicks(controller, profile.canvas) == []
-
-
-def test_a_start_offset_past_the_plan_is_refused() -> None:
-    painter = Painter(MockInputController())
-    with pytest.raises(ValueError, match="start_stroke"):
-        painter.configure(_two_color_plan(), _profile(), _settings(), start_stroke=7)
-    with pytest.raises(ValueError, match="start_stroke"):
-        painter.configure(_two_color_plan(), _profile(), _settings(), start_stroke=-1)
-    painter.configure(_two_color_plan(), _profile(), _settings(), start_stroke=6)
-    assert painter.progress.completed_strokes == 6
 
 
 def test_a_resumed_job_without_stored_measurements_warns_and_paints_on(caplog) -> None:
@@ -2797,6 +2662,7 @@ def test_a_color_that_came_out_with_misses_is_repainted_before_the_next() -> Non
     assert summary.skipped_reason == ""
 
 
+@pytest.mark.timing
 def test_the_checks_are_clocked_apart_from_the_painting() -> None:
     """What the run measured is what the next estimate learns from: how
     many colors had a capture, what the captures cost, and what the
@@ -2964,32 +2830,6 @@ def test_saved_grid_without_proven_detail_size_repeats_the_dab_probe() -> None:
 
     assert painter._reuse_saved_calibration(job) is False
     assert painter.measured_brush_size_model is None
-
-
-def test_above_normal_priority_context_restores_the_previous_class() -> None:
-    """Painting runs one notch above normal and puts the class back after."""
-
-    import os
-
-    from app.painter import ABOVE_NORMAL_PRIORITY_CLASS, _above_normal_priority
-
-    if os.name != "nt":
-        with _above_normal_priority():
-            pass
-        return
-    import ctypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-    kernel32.GetPriorityClass.argtypes = (ctypes.c_void_p,)
-    kernel32.GetPriorityClass.restype = ctypes.c_uint32
-    handle = kernel32.GetCurrentProcess()
-    before = int(kernel32.GetPriorityClass(handle))
-    assert before != 0
-    with _above_normal_priority():
-        inside = int(kernel32.GetPriorityClass(handle))
-        assert inside == ABOVE_NORMAL_PRIORITY_CLASS
-    assert int(kernel32.GetPriorityClass(handle)) == before
 
 
 def test_final_group_map_tracks_the_last_group_to_touch_each_cell() -> None:

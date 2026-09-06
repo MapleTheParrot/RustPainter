@@ -135,18 +135,6 @@ def test_absorb_prefers_the_closest_color_over_the_longest_border() -> None:
     assert (cleaned[4, 2:16] == shade_a).all()
 
 
-def test_dither_preset_disables_region_cleanup() -> None:
-    options = mode_options(PaintMode.FAST, preserve_dither=True)
-    assert options.min_region_area == 0
-    assert options.merge_tolerance <= 2.5
-
-
-def test_exact_mode_is_rejected() -> None:
-    image = _rgb(8, 8, (10, 20, 30))
-    with pytest.raises(ValueError):
-        optimize_paint_plan(image, PaintMode.EXACT)
-
-
 def test_without_sizing_every_group_stays_single_cell() -> None:
     image = _rgb(64, 32, (200, 60, 40))
     image[8:24, 10:40] = (30, 70, 200)

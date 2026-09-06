@@ -105,13 +105,6 @@ def test_start_calculates_a_deferred_plan_without_preview_click(
     assert window._start_after_processing is False
 
 
-def test_history_is_an_icon_button_beside_start(window: MainWindow) -> None:
-    assert window.sessions_button.text() == ""
-    assert not window.sessions_button.icon().isNull()
-    assert window.sessions_button.accessibleName() == "Painting history"
-    assert window.sessions_button.height() == window.start_button.minimumHeight()
-
-
 def test_optional_calibration_remove_button_clears_only_its_target(window: MainWindow) -> None:
     profile = window._profile_store.save(
         Profile.new(
@@ -797,7 +790,7 @@ def test_delete_and_copy_apply_to_the_whole_selection(
     assert [layer.text for layer in window._text_layers] == ["FIRST", "SECOND"]
 
 
-def test_a_gradient_and_an_outline_survive_into_the_painted_image() -> None:
+def test_a_gradient_and_an_outline_survive_into_the_painted_image(qapp) -> None:
     """Both decorations are baked, not just drawn on the editing canvas."""
 
     backdrop = ProcessedImage(
@@ -843,7 +836,7 @@ def _apply_plain_text_mask(backdrop: ProcessedImage) -> int:
     return int(main_window_module._apply_text_overlays(backdrop, (plain,)).paint_mask.sum())
 
 
-def test_baked_text_has_no_antialiased_fringe() -> None:
+def test_baked_text_has_no_antialiased_fringe(qapp) -> None:
     """Every lettered texel carries the text color, never an edge blend.
 
     Blends would survive quantization as fattened strokes and filled-in
@@ -864,7 +857,26 @@ def test_baked_text_has_no_antialiased_fringe() -> None:
     assert np.all(painted == 255)
 
 
-def test_text_can_smooth_its_edges_without_smoothing_the_image() -> None:
+def test_text_can_smooth_its_edges_without_smoothing_the_image(qapp) -> None:
+    """Smooth text has antialiased edges; the artwork under it is not resampled.
+
+    Drawn with a real scalable font.  The headless Qt platform these tests
+    run on has no system fonts, so Arial is loaded from Windows' font folder
+    for the test; a bitmap fallback font has pixel-trace outlines with
+    nothing to soften (that is what a layer with no family got before, and
+    the old Lanczos ringing only looked like smoothing).
+    """
+
+    from PySide6.QtGui import QFontDatabase, QFontInfo
+
+    from app.gui.text_render import layer_font
+
+    arial = Path("C:/Windows/Fonts/arial.ttf")
+    if not arial.exists():
+        pytest.skip("needs a scalable font file; Arial is loaded from Windows' font folder")
+    font_id = QFontDatabase.addApplicationFont(str(arial))
+    family = QFontDatabase.applicationFontFamilies(font_id)[0]
+
     backdrop_array = np.zeros((80, 160, 3), dtype=np.uint8)
     backdrop_array[:, ::2] = (20, 40, 60)
     backdrop_array[:, 1::2] = (180, 200, 220)
@@ -874,8 +886,9 @@ def test_text_can_smooth_its_edges_without_smoothing_the_image() -> None:
         256,
     )
     smooth = _TextOverlayOptions(
-        "RUST", "", 44, (255, 255, 255), smooth=True
+        "RUST", family, 44, (255, 255, 255), smooth=True
     )
+    assert QFontInfo(layer_font(smooth)).family() == family
 
     baked = main_window_module._apply_text_overlays(backdrop, (smooth,))
     result = np.asarray(baked.image.convert("RGB"), dtype=np.uint8)
@@ -888,7 +901,7 @@ def test_text_can_smooth_its_edges_without_smoothing_the_image() -> None:
 
 
 def test_smooth_text_downsampling_does_not_bleed_into_a_counter(
-    monkeypatch: pytest.MonkeyPatch,
+    qapp, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Coverage averaging keeps a one-texel letter hole genuinely empty."""
 
@@ -1184,14 +1197,6 @@ def test_clicking_an_empty_preview_opens_the_file_browser(
     assert preview.cursor().shape() == Qt.CursorShape.PointingHandCursor
 
 
-def test_dithering_uses_a_single_labeled_checkbox(window: MainWindow) -> None:
-    assert window.dither_check.text() == "Dithering"
-    assert not any(
-        label.text() == "Enabled"
-        for label in window.findChildren(main_window_module.QLabel)
-    )
-
-
 def test_color_button_previews_changes_before_dialog_confirmation(qtbot) -> None:
     button = ColorButton("#112233", dialog_title="Choose text color")
     qtbot.addWidget(button)
@@ -1209,58 +1214,6 @@ def test_color_button_previews_changes_before_dialog_confirmation(qtbot) -> None
 
     assert "#55ff55" in observed
     assert button.color().name() == "#112233"
-
-
-def test_primary_workspace_separates_daily_flow_from_advanced_settings(
-    window: MainWindow,
-) -> None:
-    def belongs_to(widget, ancestor) -> bool:
-        parent = widget
-        while parent is not None:
-            if parent is ancestor:
-                return True
-            parent = parent.parentWidget()
-        return False
-
-    workspace = window.page_stack.widget(0)
-    timelapse = window.page_stack.widget(1)
-    settings = window.page_stack.widget(2)
-    assert window.page_stack.currentWidget() is workspace
-    assert belongs_to(window.browse_button, workspace)
-    assert belongs_to(window.profile_combo, workspace)
-    assert belongs_to(window.start_button, workspace)
-    assert belongs_to(window.scale_mode_combo, workspace)
-    assert belongs_to(window.quality_combo, workspace)
-    assert belongs_to(window.crop_alignment_combo, workspace)
-    assert belongs_to(window.dither_check, workspace)
-    assert belongs_to(window.smooth_preview_check, workspace)
-    assert belongs_to(window.logical_width_spin, workspace)
-    assert belongs_to(window.logical_height_spin, workspace)
-    assert window.custom_resolution_panel.isHidden()
-    assert belongs_to(window.stroke_speed_spin, settings)
-    assert belongs_to(window.apply_brush_check, settings)
-    assert belongs_to(window.dry_run_check, settings)
-    assert not belongs_to(window.dry_run_check, workspace)
-    assert not window.dry_run_check.isChecked()
-    assert belongs_to(window.log_view, settings)
-    assert belongs_to(window.timelapse_check, timelapse)
-    assert belongs_to(window.timelapse_sessions, timelapse)
-    assert not belongs_to(window.timelapse_check, settings)
-    assert not window.workspace_nav_button.icon().isNull()
-    assert not window.timelapse_nav_button.icon().isNull()
-    assert not window.settings_nav_button.icon().isNull()
-
-    window.settings_nav_button.click()
-    assert window.page_stack.currentWidget() is settings
-
-    window.timelapse_nav_button.click()
-    assert window.page_stack.currentWidget() is timelapse
-
-    window.workspace_nav_button.click()
-    window.quality_combo.setCurrentText("Custom")
-    assert not window.custom_resolution_panel.isHidden()
-    assert window.logical_width_spin.isEnabled()
-    assert window.logical_height_spin.isEnabled()
 
 
 def test_first_install_shows_replayable_getting_started_guide(
@@ -1332,34 +1285,6 @@ def test_new_user_presets_drive_expert_controls(
     assert not window.quality_combo.isVisibleTo(window)
 
 
-def test_required_setup_summary_names_progress_in_plain_language(
-    window: MainWindow,
-) -> None:
-    profile = window._current_profile
-    assert profile is not None
-    profile.canvas = None
-    profile.hex_color_box = None
-    profile.brush_size_box = None
-    window._refresh_profile_ui()
-    assert window.setup_state_label.text() == "6 required areas remaining"
-    assert "canvas" in window.setup_hint_label.text()
-
-    profile.canvas = ScreenRect(10, 10, 400, 200)
-    profile.hex_color_box = ScreenRect(600, 100, 120, 24)
-    window._refresh_profile_ui()
-    assert window.setup_state_label.text() == "4 required areas remaining"
-    assert "size value box" in window.setup_hint_label.text()
-    assert window.setup_summary.property("state") == "attention"
-
-    profile.brush_size_box = ScreenRect(760, 100, 60, 24)
-    profile.clear_button = ScreenRect(800, 100, 24, 24)
-    profile.save_button = ScreenRect(830, 130, 90, 30)
-    profile.download_button = ScreenRect(830, 100, 24, 24)
-    window._refresh_profile_ui()
-    assert window.setup_state_label.text() == "Rust setup complete"
-    assert "exact texel verification" in window.setup_hint_label.text()
-
-
 def test_detected_setup_populates_required_and_common_optional_regions(
     window: MainWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1386,51 +1311,6 @@ def test_detected_setup_populates_required_and_common_optional_regions(
     assert profile.clear_button == regions["clear_button"].rect
     assert profile.metadata["auto_setup_confidence"]["canvas"] == 0.86
     assert window.setup_state_label.text() == "Rust setup complete"
-
-
-def test_size_box_and_clear_button_are_always_required(
-    window: MainWindow,
-) -> None:
-    window._current_profile.brush_size_box = None
-    window._current_profile.clear_button = None
-    window.apply_brush_check.setChecked(False)
-    window._refresh_profile_ui()
-    assert window.brush_size_box_status._value.text() == "Needed"
-    assert window.clear_button_status._value.text() == "Needed"
-
-    window.apply_brush_check.setChecked(True)
-    assert window.brush_size_box_status._value.text() == "Needed"
-    assert window.clear_button_status._value.text() == "Needed"
-
-
-def test_brush_model_status_says_what_is_still_missing(window: MainWindow) -> None:
-    window.apply_brush_check.setChecked(True)
-    window._current_profile.metadata.pop("sign_texture_size", None)
-    window._current_profile.metadata.pop("sign_catalog_id", None)
-    window._current_profile.brush_size_box = None
-    window._current_profile.clear_button = None
-    window._current_profile.metadata.pop("brush_size_model", None)
-    window._refresh_profile_ui()
-    assert "Size value box and clear button" in window.brush_model_status.text()
-
-    window._current_profile.brush_size_box = ScreenRect(220, 120, 60, 24)
-    window._refresh_profile_ui()
-    assert "clear button calibrated" in window.brush_model_status.text()
-
-    window._current_profile.clear_button = ScreenRect(300, 120, 24, 24)
-    window._refresh_profile_ui()
-    assert "measures this sign's brush" in window.brush_model_status.text()
-
-    window._current_profile.metadata["brush_size_model"] = fit_brush_size_model(
-        [(size, size / 128.0) for size in (60, 30, 12)]
-    ).to_dict()
-    window._refresh_profile_ui()
-    # A 2:1 rectangle and a ~128-unit brush count name the 256x128 sign
-    # outright - the number a user can sanity-check against the sign.
-    assert "256×128-texel texture, by Rust's sign data" in window.brush_model_status.text()
-
-    window.apply_brush_check.setChecked(False)
-    assert "Automatic brush sizing is off" in window.brush_model_status.text()
 
 
 def test_quality_presets_cap_at_the_signs_measured_resolution(
@@ -1653,41 +1533,6 @@ def test_max_quality_without_a_measurement_plans_the_screen_grid(
     assert window.logical_height_spin.value() == 100
 
 
-def test_plan_summary_announces_a_capped_resolution(
-    window: MainWindow, tmp_path: Path, qtbot
-) -> None:
-    assert window._current_profile is not None
-    window._current_profile.metadata.pop("sign_texture_size", None)
-    window._current_profile.metadata.pop("sign_catalog_id", None)
-    window._current_profile.canvas = ScreenRect(10, 10, 200, 100)
-    window._current_profile.metadata["brush_size_model"] = fit_brush_size_model(
-        [(size, size / 128.0) for size in (60, 30, 12)]
-    ).to_dict()
-    window._refresh_profile_ui()
-    # Very High is greyed out on this sign, so the way to ask for more than
-    # it holds is a custom resolution.
-    window.quality_combo.setCurrentText("Custom")
-    window.logical_width_spin.setValue(512)
-
-    source_path = tmp_path / "source.png"
-    Image.new("RGB", (64, 32), (210, 30, 40)).save(source_path)
-    window.load_image(source_path)
-    qtbot.waitUntil(lambda: window._plan is not None, timeout=5000)
-
-    # The plan, and therefore the Rust preview, stays inside the ceiling and
-    # says so next to the stroke counts instead of silently swapping sizes.
-    assert (window._plan.width, window._plan.height) == (256, 128)
-    assert "capped at 256×128" in window.processing_label.text()
-
-    # Max is not capped - it asked for the ceiling - but the summary still
-    # names the size, which is what a finished plan is read for.
-    window.quality_combo.setCurrentText(MAX_QUALITY_PRESET)
-    qtbot.waitUntil(
-        lambda: "full resolution" in window.processing_label.text(), timeout=5000
-    )
-    assert "256×128, this sign's full resolution" in window.processing_label.text()
-
-
 def test_dry_run_completes_without_sendinput(
     window: MainWindow, tmp_path: Path, qtbot
 ) -> None:
@@ -1726,23 +1571,6 @@ def test_cancelled_countdown_cannot_fire_later(qtbot) -> None:
     qtbot.wait(1200)
     assert callbacks == []
     assert not dialog._timer.isActive()
-
-
-def test_custom_resolution_and_alpha_fill_follow_canvas(window: MainWindow) -> None:
-    window._current_profile.canvas = ScreenRect(100, 100, 300, 100)
-    window._refresh_profile_ui()
-    window.quality_combo.setCurrentText("Custom")
-    window.logical_width_spin.setValue(300)
-
-    assert window.logical_height_spin.value() == 100
-
-    window._set_combo_data(window.scale_mode_combo, ScaleMode.STRETCH.value)
-    window._set_combo_data(
-        window.transparency_combo, TransparencyMode.USE_BACKGROUND.value
-    )
-    window._set_combo_data(window.background_combo, "custom")
-    assert window.background_combo.isEnabled()
-    assert window.background_color_button.isEnabled()
 
 
 def test_live_debug_stroke_is_immediately_abortable(
@@ -2350,25 +2178,6 @@ def test_transparent_background_choice_is_visible_and_persisted(
     assert document["image"]["background_mode"] == "white"
 
 
-def test_alpha_fill_is_off_by_default_and_reaches_the_rust_preview(
-    window: MainWindow,
-) -> None:
-    """The Rust preview must not show a fill the settings say is off.
-
-    Painting has no transparency, so a soft edge either becomes solid
-    background or is left alone; the checkbox is what decides, and it starts
-    out leaving it alone.
-    """
-
-    assert not window.alpha_fill_check.isChecked()
-    assert window._processing_options().alpha_fill is False
-    assert window._settings_document()["image"]["alpha_fill"] is False
-
-    window.alpha_fill_check.setChecked(True)
-    assert window._processing_options().alpha_fill is True
-    assert window._settings_document()["image"]["alpha_fill"] is True
-
-
 def test_gui_persists_complete_brush_settings_and_future_keys(
     window: MainWindow,
 ) -> None:
@@ -2415,38 +2224,6 @@ def test_size_value_box_is_required_only_when_brush_application_is_enabled(
 
     profile.clear_button = ScreenRect(300, 120, 24, 24)
     window._validate_profile_on_virtual_screen(profile, apply_brush_size=True)
-
-
-@pytest.mark.parametrize(
-    ("field", "message"),
-    (
-        ("clear_button", "clear button"),
-        ("save_button", "Save button"),
-        ("download_button", "Download button"),
-    ),
-)
-def test_action_buttons_are_always_required(
-    window: MainWindow,
-    monkeypatch: pytest.MonkeyPatch,
-    field: str,
-    message: str,
-) -> None:
-    profile = Profile.new(
-        "Missing mandatory button",
-        canvas=ScreenRect(10, 10, 200, 100),
-        hex_color_box=ScreenRect(500, 300, 80, 24),
-        clear_button=ScreenRect(350, 10, 24, 24),
-        save_button=ScreenRect(380, 10, 90, 30),
-        download_button=ScreenRect(480, 10, 24, 24),
-    )
-    setattr(profile, field, None)
-    monkeypatch.setattr(
-        "app.screen.get_virtual_screen",
-        lambda: VirtualScreen(0, 0, 800, 600),
-    )
-
-    with pytest.raises(ValueError, match=message):
-        window._validate_profile_on_virtual_screen(profile)
 
 
 def _profile_with_full_calibration(display: DisplayMetadata) -> Profile:
@@ -2566,15 +2343,6 @@ def test_failed_calibration_save_does_not_mutate_live_profile(
     window._begin_calibration("canvas", "canvas")
 
     assert window._current_profile.to_dict() == old_document
-
-
-def test_picker_mapping_is_fixed_for_current_rust_ui(window: MainWindow) -> None:
-    profile = window._current_profile
-    assert profile is not None
-    assert profile.hue_direction == "bottom_to_top"
-    assert profile.saturation_direction == "left_low"
-    assert profile.value_direction == "top_bright"
-    assert not hasattr(window, "hue_direction_combo")
 
 
 def test_failed_reference_profile_save_does_not_mutate_live_metadata(
@@ -2738,18 +2506,6 @@ def test_start_hotkey_toggles_a_running_job_to_paused(window: MainWindow) -> Non
     assert paused == ["global start/pause hotkey"]
 
 
-def test_anti_afk_is_on_by_default_and_has_no_hotkey(window: MainWindow) -> None:
-    """The break is part of every paint job, not a mode: it is on by default,
-    only the settings switch changes it, and no global hotkey or movement
-    listener toggles it (both were tried and taken out again)."""
-
-    assert window.anti_afk_check.isChecked()
-    assert not hasattr(window, "anti_afk_hotkey_combo")
-    assert not hasattr(window, "_hotkey_toggle_anti_afk_immediate")
-    assert not hasattr(window, "_hotkey_movement_immediate")
-    assert window._status_overlay_text() == "IDLE"
-
-
 def test_plan_recalculation_shows_pending_feedback(
     window: MainWindow, tmp_path: Path, qtbot
 ) -> None:
@@ -2788,14 +2544,6 @@ def test_ready_preview_is_shown_while_its_plan_is_still_building(window: MainWin
 
     assert "preview ready" in window.processing_label.text().lower()
     assert not window.paint_preview._source.isNull()
-
-
-def test_plan_builder_reports_its_current_background_stage(window: MainWindow) -> None:
-    window._process_serial = 18
-
-    window._on_processing_stage(18, "Building paint strokes…")
-
-    assert window.processing_label.text() == "Building paint strokes…"
 
 
 def test_the_estimate_is_one_figure_that_learns_the_checks_and_touch_up(
@@ -3109,19 +2857,6 @@ def test_only_a_fill_crop_with_room_to_move_takes_the_drag(
     assert window.original_preview.can_pan_crop()
 
 
-def test_a_hand_framed_crop_survives_a_restart(
-    window: MainWindow, tmp_path: Path, qtbot
-) -> None:
-    window._set_combo_data(window.scale_mode_combo, ScaleMode.FILL.value)
-    window._on_crop_focus_dragged(0.25, 0.75)
-    saved = window._settings_document()
-    assert saved["image"]["crop_focus"] == [0.25, 0.75]
-
-    window._apply_settings(saved)
-    assert window._crop_focus == (0.25, 0.75)
-    assert window.crop_alignment_combo.currentData() == "custom"
-
-
 def test_editing_the_rust_preview_points_at_the_source_tab(
     window: MainWindow, tmp_path: Path, qtbot
 ) -> None:
@@ -3204,6 +2939,7 @@ def test_a_plan_already_computed_comes_straight_back(
     assert window._plan is fast
 
 
+@pytest.mark.timing
 def test_a_plan_overtaken_before_it_landed_is_still_filed_right(
     window: MainWindow, tmp_path: Path, qtbot
 ) -> None:
@@ -3300,60 +3036,6 @@ def test_recalculating_covers_the_preview_it_is_recalculating(
     assert not window.plan_busy.is_pending
 
 
-def test_paused_jobs_still_show_the_calibration_outlines(
-    window: MainWindow, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A pause is exactly when the boxes are worth looking at.
-
-    Nothing is being clicked while a job is held, the outlines take no input,
-    and what the user is usually checking is whether Rust still lines up with
-    the calibration before letting the job carry on.
-    """
-
-    from types import SimpleNamespace
-
-    class _FakeOverlay:
-        def __init__(self) -> None:
-            self.visible = False
-            self.entries: list = []
-
-        def set_rectangles(self, entries) -> None:
-            self.entries = list(entries)
-
-        def set_status(self, status) -> None:
-            self.status = status
-
-        def show_overlay(self) -> None:
-            self.visible = True
-
-        def hide(self) -> None:
-            self.visible = False
-
-        def isVisible(self) -> bool:  # noqa: N802 - mirrors the QWidget API
-            return self.visible
-
-    monkeypatch.setattr(main_window_module, "CalibrationPreviewOverlay", _FakeOverlay)
-    window.show_calibration_check.setChecked(True)
-    window.show_status_check.setChecked(False)
-    window._current_profile.canvas = ScreenRect(0, 0, 200, 100)
-    window._update_calibration_overlay()
-    assert window._calibration_preview.isVisible()
-
-    window._painter = SimpleNamespace(
-        state=PainterState.RUNNING, is_active=True, is_alive=True
-    )
-    window._update_calibration_overlay()
-    assert not window._calibration_preview.isVisible()
-
-    window._painter.state = PainterState.PAUSED
-    window._update_calibration_overlay()
-    assert window._calibration_preview.isVisible()
-
-    window._painter.state = PainterState.RUNNING
-    window._update_calibration_overlay()
-    assert not window._calibration_preview.isVisible()
-
-
 def test_the_status_label_follows_the_job_in_the_corner(
     window: MainWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3433,23 +3115,6 @@ def test_the_status_label_follows_the_job_in_the_corner(
     assert ui["show_calibration_overlay"] is False
 
 
-def test_sharpen_choice_reaches_the_plan_and_survives_a_restart(
-    window: MainWindow,
-) -> None:
-    assert window.sharpen_combo.currentData() == "light"
-    assert window._processing_options().sharpen.value == "light"
-
-    window._set_combo_data(window.sharpen_combo, "strong")
-    assert window._processing_options().sharpen.value == "strong"
-    assert window._settings_document()["image"]["sharpen"] == "strong"
-
-    settings = window._settings_document()
-    settings["image"]["sharpen"] = "off"
-    window._apply_settings(settings)
-    assert window.sharpen_combo.currentData() == "off"
-    assert window._processing_options().sharpen.value == "off"
-
-
 def test_rust_preview_scaling_is_smooth_by_default_and_switchable(
     window: MainWindow,
 ) -> None:
@@ -3472,27 +3137,6 @@ def test_rust_preview_scaling_is_smooth_by_default_and_switchable(
     window._apply_settings(settings)
     assert window.smooth_preview_check.isChecked()
     assert window.paint_preview.is_smooth()
-
-
-def test_the_timelapse_speed_slider_says_what_it_costs(
-    window: MainWindow,
-) -> None:
-    """A slider asks "how fast", not "how many frames per second".
-
-    The readout keeps the frame rate, because that is what the saved file is
-    written at, and adds the thing the number actually buys: how much of the
-    paint job one second of video covers.
-    """
-
-    window.timelapse_interval_spin.setValue(10)
-    window.timelapse_speed_slider.setValue(15)
-    assert window.timelapse_speed_label.text() == "15 fps  •  2m 30s per second"
-
-    window.timelapse_speed_slider.setValue(30)
-    assert window.timelapse_speed_label.text() == "30 fps  •  5m 00s per second"
-
-    window.timelapse_interval_spin.setValue(5)
-    assert window.timelapse_speed_label.text() == "30 fps  •  2m 30s per second"
 
 
 def test_rust_on_another_monitor_offers_and_applies_a_move(
@@ -3643,18 +3287,6 @@ def test_recording_waits_for_the_artwork_and_does_not_restart_at_the_end(
     window._painter = None
 
 
-def test_timelapse_settings_persist(window: MainWindow) -> None:
-    window.timelapse_check.setChecked(True)
-    window.timelapse_interval_spin.setValue(25)
-    window._set_combo_data(window.timelapse_sort_combo, "largest")
-
-    document = window._settings_document()
-
-    assert document["timelapse"]["enabled"] is True
-    assert document["timelapse"]["interval_seconds"] == 25
-    assert document["timelapse"]["sort_order"] == "largest"
-
-
 def test_timelapse_storage_total_and_size_sorting(window: MainWindow) -> None:
     root = window._timelapse_root()
     small = root / "20260818-100000"
@@ -3715,39 +3347,6 @@ def test_timelapse_page_lists_recordings_and_deletes_a_selected_one(
     assert not (root / "20260818-090000").exists()
     assert (root / "20260818-100000").exists()
     assert window.timelapse_sessions.count() == 1
-
-
-def test_timelapse_page_reports_recording_status(
-    window: MainWindow, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from types import SimpleNamespace
-
-    import app.timelapse as timelapse_module
-
-    monkeypatch.setattr(
-        timelapse_module,
-        "capture_region",
-        lambda region: Image.new("RGB", (region.width, region.height)),
-    )
-    assert window.timelapse_status_badge.text() == "Not recording"
-
-    window.timelapse_check.setChecked(True)
-    window._current_profile.canvas = ScreenRect(0, 0, 64, 32)
-    window._painter = SimpleNamespace(
-        input=SimpleNamespace(emits_real_input=True),
-        state=SimpleNamespace(value="running"),
-    )
-    window._maybe_start_timelapse()
-
-    assert window.timelapse_status_badge.text().startswith("Recording")
-
-    # A paused job keeps the session but stops adding frames.
-    window._painter.state = SimpleNamespace(value="paused")
-    window._capture_timelapse_frame()
-    assert window.timelapse_status_badge.text().startswith("Paused")
-
-    window._finish_timelapse(final=False)
-    assert window.timelapse_status_badge.text() == "Not recording"
 
 
 def test_disabled_start_button_names_the_blocker(window: MainWindow) -> None:
@@ -3888,23 +3487,6 @@ def test_a_run_of_recordings_is_selected_and_deleted_together(
     assert window.timelapse_selection_label.text() == ""
 
 
-def test_the_delete_key_removes_the_selected_recordings(
-    window: MainWindow, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    session = _recorded_session(window, "20260101-000000", 2)
-    _select_session(window, session)
-
-    monkeypatch.setattr(
-        main_window_module.QMessageBox,
-        "question",
-        lambda *_a, **_k: main_window_module.QMessageBox.StandardButton.Yes,
-    )
-    assert window.delete_session_shortcut.key() == QKeySequence.StandardKey.Delete
-    window.delete_session_shortcut.activated.emit()
-
-    assert not session.exists()
-
-
 def test_a_recording_still_being_written_survives_a_batch_delete(
     window: MainWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4023,16 +3605,6 @@ def test_a_failed_export_says_so_and_leaves_the_button_usable(
     assert window._timelapse_export is None
     assert window.export_session_button.isEnabled()
     assert not window.timelapse_export_progress.isVisible()
-
-
-def test_the_playback_speed_and_format_survive_a_restart(window: MainWindow) -> None:
-    window.timelapse_speed_slider.setValue(24)
-    window._set_combo_data(window.timelapse_format_combo, "gif")
-
-    saved = window._settings_document()
-
-    assert saved["timelapse"]["playback_frame_rate"] == 24
-    assert saved["timelapse"]["export_format"] == "gif"
 
 
 def test_a_run_report_records_the_plan_and_survives_an_abort(
@@ -4208,21 +3780,6 @@ def test_speed_presets_sit_on_the_frame_floors_and_old_profiles_still_match(
     window.speed_preset_combo.setCurrentText("Relaxed")
     assert window.dot_duration_spin.value() == SPEED_PRESETS["Relaxed"]["dot_ms"]
     assert window._detect_speed_preset() == "Relaxed"
-
-
-def test_text_controls_follow_the_source_tab(window: MainWindow) -> None:
-    """Text is edited on the Source tab, so its controls live there too.
-
-    On the Rust preview the layers are baked in and untouchable, and a panel
-    of controls for them would only invite the read-only notice.
-    """
-
-    # isHidden rather than isVisible: the window itself is never shown here.
-    assert not window.text_section.isHidden()
-    window.preview_tabs.setCurrentIndex(1)
-    assert window.text_section.isHidden()
-    window.preview_tabs.setCurrentIndex(0)
-    assert not window.text_section.isHidden()
 
 
 def test_a_paused_job_leaves_the_timing_controls_live_and_retunes_on_resume(

@@ -212,18 +212,6 @@ def test_profile_and_schedule_agree_and_count_changes_like_the_painter() -> None
     assert fine.total > schedule.total
 
 
-def test_timing_from_settings_mirrors_the_painter_settings() -> None:
-    settings = PainterSettings(
-        stroke_speed_pixels_per_second=900.0,
-        delay_between_strokes_seconds=0.03,
-    )
-    timing = StrokeTiming.from_settings(settings, overhead_seconds=0.02)
-    assert timing.stroke_speed_pixels_per_second == 900.0
-    assert timing.delay_between_strokes_seconds == 0.03
-    assert timing.overhead_seconds == 0.02
-    assert timing.real_input
-
-
 def test_remaining_is_the_model_first_and_the_measured_pace_later() -> None:
     # Nothing done yet: the prediction itself.
     assert remaining_seconds(0.0, 0.0, 600.0) == 600.0

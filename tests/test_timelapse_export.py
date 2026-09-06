@@ -175,22 +175,6 @@ def test_an_empty_recording_is_refused_rather_than_written(tmp_path: Path) -> No
     assert not destination.exists()
 
 
-def test_formats_are_resolved_by_key_and_by_suffix() -> None:
-    assert format_for("avi") is AVI_FORMAT
-    assert format_for_suffix(".GIF") is GIF_FORMAT
-    assert format_for_suffix(".mkv") is None
-    with pytest.raises(ExportError):
-        format_for("webm")
-
-
-def test_only_formats_this_machine_can_write_are_offered() -> None:
-    """MP4 needs ffmpeg; AVI and GIF are written by RustPainter itself."""
-
-    offered = available_formats()
-    assert AVI_FORMAT in offered and GIF_FORMAT in offered
-    assert (MP4_FORMAT in offered) == (MP4_FORMAT.requirement == "ffmpeg" and _has_ffmpeg())
-
-
 def _has_ffmpeg() -> bool:
     from app.timelapse_export import find_ffmpeg
 

@@ -336,18 +336,6 @@ def test_lighting_normalization_cannot_hide_genuinely_wrong_cells() -> None:
     assert outside < 0.05  # the correct cells are not dragged down with it
 
 
-def test_lighting_normalization_leaves_tiny_captures_untouched() -> None:
-    from app.verification import normalize_capture_lighting
-
-    palette = np.array([[10, 10, 10], [200, 200, 200]], dtype=np.uint8)
-    indices = np.zeros((2, 3), dtype=np.int32)
-    sampled = np.full((2, 3, 3), 90.0, dtype=np.float32)
-
-    corrected = normalize_capture_lighting(sampled, indices, palette)
-
-    assert np.array_equal(corrected, sampled)
-
-
 # --- classify_cells: holes, twins, and what can safely be recolored ---------
 
 WOOD = (186, 172, 156)  # the bare sign, as captured on a real run

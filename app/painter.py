@@ -898,6 +898,9 @@ class Painter:
         # Suspended through the anti-AFK break, which closes the UI itself.
         self._ui_guard: PaintingUiGuard | None = None
         self._ui_guard_suspended = False
+        # Set while the job is paused because the UI was seen to be gone:
+        # the first look after the resume pauses again on a single miss.
+        self._ui_known_missing = False
         self._last_ui_check = 0.0
         self._ui_missing_checks = 0
         self._confirmation_summary = ConfirmationSummary()
@@ -1351,6 +1354,7 @@ class Painter:
             self._last_anti_afk_at = self._started_at
             self._ui_guard = None
             self._ui_guard_suspended = False
+            self._ui_known_missing = False
             self._last_ui_check = 0.0
             self._ui_missing_checks = 0
             self._confirmation_summary = ConfirmationSummary()
@@ -5573,6 +5577,7 @@ class Painter:
                 return True
             if present:
                 self._ui_missing_checks = 0
+                self._ui_known_missing = False
                 self._last_ui_check = time.monotonic()
                 return True
             if time.monotonic() >= deadline:
@@ -5581,7 +5586,7 @@ class Painter:
                     self._AFK_REOPEN_GRACE_SECONDS,
                     self._AFK_INTERACT_KEY,
                 )
-                guard.disarm()
+                self._hold_ui_fingerprint_through_pause()
                 return False
             self._interruptible_sleep(
                 self._AFK_REOPEN_POLL_SECONDS, epoch=epoch, check_focus=True
@@ -5615,13 +5620,12 @@ class Painter:
     def _confirm_painting_ui(self, job: _Job) -> None:
         """Fingerprint the painting UI before the job's first input.
 
-        The fingerprint has to come from the painting UI, and the hue bar is
-        what proves it did.  A screen without one - the countdown ran out
-        before the sign was opened, say - pauses the job until the user
-        opens the sign and resumes, when it is fingerprinted afresh.  That
-        is the same mistake the guard exists to catch, caught a stroke
-        earlier.  Turning the guard off during the pause lets the job go
-        on without it.
+        The fingerprint has to come from the painting UI.  Should the guard
+        ever say the screen did not show it - it has no proof of that since
+        the hue bar left the calibration, so today it always arms - the job
+        pauses until the user opens the sign and resumes, when it is
+        fingerprinted afresh.  Turning the guard off during the pause lets
+        the job go on without it.
         """
 
         self._ui_guard = None
@@ -5666,8 +5670,8 @@ class Painter:
             )
             return True
         LOGGER.warning(
-            "The painting UI was not recognised on the screen: the hue bar is "
-            "not where it was calibrated"
+            "The painting UI was not recognised on the screen where it was "
+            "calibrated"
         )
         return False
 
@@ -5675,9 +5679,9 @@ class Painter:
         """Pause when the painting UI's widgets have gone from the screen.
 
         Returns True when the job just paused and the caller must re-evaluate
-        its state.  A guard a pause turned on, or one a pause for a missing
-        UI disarmed, is armed from the screen here - when the hue bar is on
-        it, and with a pause when it is not.
+        its state.  A guard that a pause turned on is armed from the screen
+        here; one that paused for a missing UI keeps its fingerprint and
+        looks again before the next stroke.
         """
 
         guard = self._ui_guard
@@ -5707,19 +5711,40 @@ class Painter:
             return False
         if verdict.present:
             self._ui_missing_checks = 0
+            self._ui_known_missing = False
             return False
         self._ui_missing_checks += 1
-        if self._ui_missing_checks < self._UI_GUARD_MISSING_CHECKS_TO_PAUSE:
+        if (
+            not self._ui_known_missing
+            and self._ui_missing_checks < self._UI_GUARD_MISSING_CHECKS_TO_PAUSE
+        ):
             return False
         self._ui_missing_checks = 0
         LOGGER.warning(
             "The painting UI is no longer on the screen (%s); pausing",
             verdict.describe(),
         )
-        # Fingerprinted again once the user has the sign open and resumes.
-        guard.disarm()
+        self._hold_ui_fingerprint_through_pause()
         self.pause(self._UI_NOT_FOUND_REASON)
         return True
+
+    def _hold_ui_fingerprint_through_pause(self) -> None:
+        """Keep the UI's fingerprint across a pause for its absence.
+
+        The fingerprint was taken with the sign open, and the widgets sit at
+        calibrated screen positions, so it is as true after the pause as
+        before.  Taking a new one on resume would fingerprint whatever is
+        there - the game world, if the user resumed without reopening the
+        sign - and the guard would then pause the moment the sign came back,
+        the opposite of its job (the hue bar used to prove the UI was there
+        before a fingerprint was taken; nothing watched today can).  The
+        first look after the resume happens before the next stroke, and one
+        miss is enough to pause again: the UI was already known to be gone.
+        """
+
+        self._last_ui_check = 0.0
+        self._ui_missing_checks = 0
+        self._ui_known_missing = True
 
     # An interim audit is worth its export only after this many fresh
     # strokes: fewer can have missed at most a few cells, and the final

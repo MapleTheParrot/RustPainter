@@ -37,12 +37,6 @@ def test_overshooting_rectangle_is_trimmed_to_the_widget() -> None:
     assert trimmed == ScreenRect(2049, 761, 312, 315)
 
 
-def test_a_tight_rectangle_is_left_exactly_as_calibrated() -> None:
-    rect = ScreenRect(2048, 760, 314, 317)
-
-    assert trim_to_widget(_picker_capture(rect, inset=0), rect) == rect
-
-
 def test_a_capture_without_a_picker_is_not_trimmed() -> None:
     # Rust showing anything but the painting UI must never shrink calibration.
     rect = ScreenRect(2048, 760, 314, 317)

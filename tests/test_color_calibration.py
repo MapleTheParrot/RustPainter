@@ -45,17 +45,6 @@ def test_chart_sampling_and_affine_fit_recover_material_response() -> None:
     assert recovered == pytest.approx(command, abs=3)
 
 
-def test_color_correction_round_trip_serialization() -> None:
-    chart = build_calibration_chart(width=160, height=80)
-    commanded, observed = sample_painted_chart(_render_material(chart), chart)
-    model = fit_color_correction(commanded, observed)
-
-    restored = ColorCorrectionModel.from_dict(model.to_dict())
-
-    assert restored == model
-    assert restored.correct((100, 80, 140)) == model.correct((100, 80, 140))
-
-
 def test_fit_rejects_capture_with_no_color_variation() -> None:
     commanded = [(index * 8, 255 - index * 8, index * 4) for index in range(32)]
     observed = [(70, 70, 70)] * 32

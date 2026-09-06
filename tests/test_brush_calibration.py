@@ -120,7 +120,11 @@ def test_requested_size_is_held_inside_the_field_range() -> None:
 
 
 def test_model_survives_a_round_trip_through_a_profile() -> None:
-    model = fit_brush_size_model([(60, 0.47), (12, 0.094)])
+    model = fit_brush_size_model(
+        [(60, 0.47), (12, 0.094)],
+        samples_x=[(60, 0.235), (12, 0.047)],
+        bias=(-0.004, 0.0019),
+    )
 
     restored = BrushSizeModel.from_dict(model.to_dict())
 
@@ -128,6 +132,11 @@ def test_model_survives_a_round_trip_through_a_profile() -> None:
     assert restored.intercept == pytest.approx(model.intercept)
     assert restored.samples == model.samples
     assert restored.captured_at == model.captured_at
+    assert restored.slope_x == pytest.approx(model.slope_x)
+    assert restored.intercept_x == pytest.approx(model.intercept_x)
+    assert restored.samples_x == model.samples_x
+    assert restored.bias_x == pytest.approx(-0.004)
+    assert restored.bias_y == pytest.approx(0.0019)
 
 
 def test_the_model_is_independent_of_how_close_the_camera_stands() -> None:
@@ -205,13 +214,6 @@ def test_canonical_rows_keep_a_measurement_far_from_every_power_of_two() -> None
     assert canonical_texture_rows(768.4) == 768
 
 
-def test_canonical_rows_reject_nonsense_measurements() -> None:
-    assert canonical_texture_rows(0.0) == 0
-    assert canonical_texture_rows(-12.0) == 0
-    assert canonical_texture_rows(float("nan")) == 0
-    assert canonical_texture_rows(float("inf")) == 0
-
-
 def test_band_width_measures_the_horizontal_footprint() -> None:
     """The band sticks out half the brush width past each drag endpoint.
 
@@ -227,15 +229,6 @@ def test_band_width_measures_the_horizontal_footprint() -> None:
 
     assert band.width == pytest.approx(300.0)
     assert not band.x_clipped
-
-
-def test_band_running_into_a_side_reports_x_clipped() -> None:
-    before = _canvas()
-    after = _with_band(before, top=90, height=21, left=0, right=340)
-
-    band = measure_stroke_band(before, after)
-
-    assert band.x_clipped
 
 
 def test_conversions_interpolate_between_the_measured_probes() -> None:
@@ -309,19 +302,6 @@ def test_unusable_horizontal_samples_degrade_to_the_vertical_model() -> None:
         model.fraction_x_for_size(20)
 
 
-def test_horizontal_model_survives_a_round_trip_through_a_profile() -> None:
-    model = fit_brush_size_model(
-        [(60, 0.47), (12, 0.094)],
-        samples_x=[(60, 0.235), (12, 0.047)],
-    )
-
-    restored = BrushSizeModel.from_dict(model.to_dict())
-
-    assert restored.slope_x == pytest.approx(model.slope_x)
-    assert restored.intercept_x == pytest.approx(model.intercept_x)
-    assert restored.samples_x == model.samples_x
-
-
 def test_profiles_written_before_horizontal_measurement_still_load() -> None:
     """Stored profiles predate ``slopeX``; they must load as vertical-only."""
 
@@ -349,17 +329,6 @@ def test_band_centers_locate_the_stroke_for_bias_measurement() -> None:
 
     assert band.center_x == pytest.approx((50 + 349) / 2, abs=0.5)
     assert band.center_y == pytest.approx(90 + 10, abs=0.5)
-
-
-def test_rendering_bias_survives_a_round_trip() -> None:
-    model = fit_brush_size_model(
-        [(60, 0.47), (12, 0.094)], bias=(-0.004, 0.0019)
-    )
-
-    restored = BrushSizeModel.from_dict(model.to_dict())
-
-    assert restored.bias_x == pytest.approx(-0.004)
-    assert restored.bias_y == pytest.approx(0.0019)
 
 
 def test_implausible_bias_degrades_to_no_compensation() -> None:

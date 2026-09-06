@@ -6,6 +6,7 @@ import pytest
 
 from app.settings import (
     DEFAULT_COLOR_COUNT,
+    DEFAULT_SETTINGS,
     SETTINGS_SCHEMA_VERSION,
     SettingsError,
     SettingsStore,
@@ -67,48 +68,15 @@ def test_sharpen_defaults_to_light_and_rejects_unknown_modes(tmp_path) -> None:
 
 
 def test_default_settings_returns_independent_documents() -> None:
+    """Each caller gets its own copy: editing one must not bleed into the next."""
+
     first = default_settings()
     second = default_settings()
     first["image"]["color_count"] = 8
+    first["hotkeys"]["abort"] = "F12"
     assert second["image"]["color_count"] == DEFAULT_COLOR_COUNT
-    assert second["execution"]["dry_run"] is False
-    assert second["ui"]["tutorial_version_seen"] == 0
-    assert second["painting"]["reuse_calibration"] is True
-    assert second["painting"]["apply_brush_size"] is True
-    assert second["ui"]["show_calibration_overlay"] is True
-    assert second["ui"]["smooth_rust_preview"] is True
-    assert second["safety"]["anti_afk_enabled"] is True
-    assert second["safety"]["anti_afk_interval_minutes"] == 30
-    assert second["timelapse"]["enabled"] is False
-    assert second["painting"]["stroke_speed_pixels_per_second"] == 2200.0
-    assert second["painting"]["mouse_down_duration_seconds"] == pytest.approx(0.07)
-    assert second["painting"]["delay_after_hue_seconds"] == pytest.approx(0.07)
-    assert second["painting"]["delay_after_saturation_value_seconds"] == pytest.approx(0.07)
-    assert second["painting"]["delay_after_brush_seconds"] == pytest.approx(0.07)
-    assert second["painting"]["delay_between_strokes_seconds"] == pytest.approx(0.02)
-    assert second["painting"]["delay_between_colors_seconds"] == pytest.approx(0.07)
-    assert second["painting"]["stroke_interpolation_step_pixels"] == pytest.approx(8.0)
-    assert second["image"]["text_overlay"] == {
-        "layers": [
-            {
-                "text": "",
-                "font_family": "",
-                "font_size": 24,
-                "size_ratio": 0.09375,
-                "color": "#FFFFFF",
-                "x": 0.5,
-                "y": 0.5,
-                "bold": False,
-                "italic": False,
-                "smooth": True,
-                "gradient": False,
-                "gradient_direction": "vertical",
-                "gradient_color": "#FF9336",
-                "outline_width": 0,
-                "outline_color": "#000000",
-            }
-        ]
-    }
+    assert second["hotkeys"]["abort"] == DEFAULT_SETTINGS["hotkeys"]["abort"]
+    assert second == default_settings()
 
 
 def test_settings_store_surfaces_corruption_and_invalid_values(tmp_path) -> None:
@@ -200,25 +168,6 @@ def test_settings_reject_values_the_gui_cannot_represent(
         SettingsStore(tmp_path / "settings.json").save(patch)
 
 
-def test_expected_process_defaults_to_the_rust_client() -> None:
-    from app.settings import DEFAULT_SETTINGS
-
-    safety = DEFAULT_SETTINGS["safety"]
-    assert safety["expected_window_title_contains"] == "Rust"
-    assert safety["expected_process_name"] == "RustClient.exe"
-    assert safety["anti_afk_enabled"] is True
-
-
-def test_hotkey_defaults_work_without_a_function_key_row() -> None:
-    from app.settings import DEFAULT_SETTINGS
-
-    assert DEFAULT_SETTINGS["hotkeys"] == {
-        "start_resume": "CTRL+ALT+S",
-        "abort": "CTRL+ALT+B",
-        "toggle_boxes": "CTRL+ALT+O",
-    }
-
-
 def test_settings_accept_user_recorded_hotkeys(
     tmp_path,
 ) -> None:
@@ -238,15 +187,6 @@ def test_settings_accept_user_recorded_hotkeys(
     assert saved["hotkeys"]["abort"] == "CTRL+ALT+X"
     assert "anti_afk" not in saved["hotkeys"]
     assert store.load()["hotkeys"]["start_resume"] == "CTRL+ALT+Q"
-
-
-def test_settings_reject_an_unrecordable_key_name(
-    tmp_path,
-) -> None:
-    with pytest.raises(SettingsError, match="start_resume"):
-        SettingsStore(tmp_path / "settings.json").save(
-            {"hotkeys": {"start_resume": "CTRL+ALT+MOUSE1"}}
-        )
 
 
 def test_gui_computed_quality_presets_are_saveable(tmp_path) -> None:

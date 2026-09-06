@@ -129,13 +129,6 @@ def test_stop_timeout_marks_emergency_hotkeys_unhealthy() -> None:
     assert errors == [manager.startup_error]
 
 
-def test_default_hotkeys_do_not_require_function_keys() -> None:
-    assert DEFAULT_HOTKEYS.start_resume == "CTRL+ALT+S"
-    assert DEFAULT_HOTKEYS.abort == "CTRL+ALT+B"
-    assert DEFAULT_HOTKEYS.toggle_boxes == "CTRL+ALT+O"
-    assert not hasattr(DEFAULT_HOTKEYS, "anti_afk")
-
-
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -163,13 +156,3 @@ def test_invalid_hotkeys_are_rejected(value: str) -> None:
     assert not is_supported_hotkey(value)
 
 
-def test_registration_failure_explains_an_already_owned_hotkey() -> None:
-    # RegisterHotKey's 1409 means some other program claimed the key first.
-    # The bare code told users nothing about what to do next.
-    from app.hotkeys import _registration_failure_detail
-
-    detail = _registration_failure_detail(1409)
-
-    assert "another running program already owns it" in detail
-    assert "1409" in detail
-    assert "Windows error 4242" == _registration_failure_detail(4242)

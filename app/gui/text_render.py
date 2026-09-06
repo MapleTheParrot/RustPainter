@@ -21,6 +21,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QFontDatabase,
     QFontMetricsF,
     QLinearGradient,
     QPainter,
@@ -73,9 +74,18 @@ class TextStyle:
 
 
 def layer_font(layer: Any) -> QFont:
-    """Build the font a layer describes, in logical canvas pixels."""
+    """Build the font a layer describes, in logical canvas pixels.
 
-    font = QFont(str(getattr(layer, "font_family", "") or ""))
+    A layer with no family named gets the system's UI font rather than
+    Qt's bare default: on Windows that default resolves to MS Sans Serif,
+    a bitmap font whose outlines are pixel traces, so smooth text drawn
+    with it has no edge to soften.
+    """
+
+    family = str(getattr(layer, "font_family", "") or "")
+    if not family:
+        family = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont).family()
+    font = QFont(family)
     font.setPixelSize(max(1, int(getattr(layer, "font_size", 24))))
     font.setBold(bool(getattr(layer, "bold", False)))
     font.setItalic(bool(getattr(layer, "italic", False)))

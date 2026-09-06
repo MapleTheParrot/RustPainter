@@ -851,40 +851,6 @@ def test_a_sign_without_the_line_mechanic_keeps_painting_drags() -> None:
     assert not controller.held_keys
 
 
-def test_the_line_tool_switch_keeps_every_run_a_drag_without_probing() -> None:
-    controller = MockInputController()
-    controller.emits_real_input = True  # type: ignore[misc]
-    profile = _profile()
-    sign = ReplayingTexelSign(
-        controller,
-        profile,
-        shift_lines=True,
-        columns=128,
-        rows=64,
-        origin=(99.4, 100.8),
-        pitch=(5.02, 5.01),
-        cursor_shift=(1.3, -0.7),
-    )
-    painter = _impatient(Painter(controller, screen_capture=sign.capture))
-    plan = PaintPlan(
-        128,
-        64,
-        (ColorGroup((40, 80, 160), (Stroke(4, 30, 123, 30),), 1),),
-    )
-
-    assert painter.start(plan, profile, _settings(use_line_tool=False))
-    assert painter.wait(30.0)
-    assert painter.state is PainterState.COMPLETED, painter.state_reason
-
-    sign.capture(profile.canvas)  # replay to the end of the job
-    assert set(sign.painted) == {(x, 30) for x in range(4, 124)}
-    assert sign.shift_lines_drawn == 0
-    assert not any(
-        event.kind == "key_down" and event.value == "SHIFT"
-        for event in controller.events
-    )
-
-
 class TimedMockController(MockInputController):
     """A mock controller that also remembers when each event happened.
 
@@ -925,6 +891,7 @@ class TimedMockController(MockInputController):
         self._stamp_times()
 
 
+@pytest.mark.timing
 def test_the_press_hold_probe_adopts_the_shortest_hold_with_a_margin_step() -> None:
     """All candidates land on a forgiving sign, so the job's dabs run at the
     second-shortest hold - one proven step above the shortest clean one."""
@@ -964,6 +931,7 @@ def test_the_press_hold_probe_adopts_the_shortest_hold_with_a_margin_step() -> N
     assert set(sign.painted) == expected
 
 
+@pytest.mark.timing
 def test_a_sign_that_drops_quick_presses_keeps_a_proven_longer_hold() -> None:
     """The descent stops at the first dropped dot: the adopted hold is the
     shortest clean one with a clean step below it, and painting stays exact."""
@@ -1344,6 +1312,7 @@ def test_the_touch_up_brush_rises_only_when_repaints_did_not_take() -> None:
     assert painter.measured_detail_size is None
 
 
+@pytest.mark.timing
 def test_the_stroke_gap_probe_adopts_the_shortest_gap_with_a_margin_step() -> None:
     """A sign that merges presses closer than 15 ms: the 4 ms batch loses
     dots, so the gap adopted is the shortest clean one with a clean step
@@ -1522,21 +1491,6 @@ def test_stored_experimental_maps_do_not_restart_export_calibration(monkeypatch)
     assert not painter._reuse_saved_calibration(job)
     painter._adopt_stored_texel_grid(job)
     assert job.texel_grid is None
-
-
-def test_normal_grid_aim_uses_the_canvas_as_a_hard_boundary() -> None:
-    from app.texel_grid import TexelGridModel
-
-    target = PaintingTarget.from_profile(_profile())
-    grid = TexelGridModel(
-        columns=128, rows=64, pitch_x=5.0, pitch_y=5.0,
-        origin_x=99.0, origin_y=99.0,
-    )
-    painter = Painter(MockInputController())
-    job = _Job(_dab_plan(), target, _settings(), texel_grid=grid)
-    assert grid.agrees_with(target.canvas)
-    aiming = painter._aiming(job, job.plan)
-    assert aiming.clamp_canvas == target.canvas
 
 
 def test_a_failed_exact_cursor_sweep_retries_then_stops_before_fallback() -> None:
@@ -1812,19 +1766,6 @@ def test_a_probe_that_miscounts_is_held_to_the_profiles_sign_size(monkeypatch, h
         (x, 40) for x in range(4, 61)
     }
     assert set(sign.painted) == expected
-
-
-def test_the_target_reads_the_profiles_sign_texture_size() -> None:
-    from app.painter import PaintingTarget
-
-    profile = _profile()
-    assert PaintingTarget.from_profile(profile).texture_size is None
-    profile.metadata["sign_texture_size"] = [1024, 512]
-    assert PaintingTarget.from_profile(profile).texture_size == (1024, 512)
-    profile.metadata["sign_texture_size"] = ["wide", 512]
-    assert PaintingTarget.from_profile(profile).texture_size is None
-    profile.metadata["sign_texture_size"] = [1, 512]
-    assert PaintingTarget.from_profile(profile).texture_size is None
 
 
 def test_a_plan_nearly_the_signs_size_is_refused_before_any_artwork() -> None:

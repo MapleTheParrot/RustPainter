@@ -8,23 +8,22 @@ or into the game world, where every stroke is a click on something that is
 not a sign.
 
 The calibration already says where the painting UI's fixed furniture is:
-the colour box, the hue bar, the Clear (trash) button, the Save button.
-Those widgets look the same from the first stroke to the last, so a copy of
-each taken as the job starts is a fingerprint of "the painting UI is open",
-and a capture that no longer resembles it is the UI having gone.
+the Clear (trash) button and the Save button.  Those widgets look the same
+from the first stroke to the last, so a copy of each taken as the job starts
+is a fingerprint of "the painting UI is open", and a capture that no longer
+resembles it is the UI having gone.  (The colour box and hue bar used to be
+watched too, and the hue bar proved the fingerprint was of the painting UI;
+colours are typed into the hex field now, so neither is calibrated.)
 
 Resemblance is measured as correlation rather than pixel error.  Pixel
 error saturates: a dark button against a dark wall scores well on it even
 though nothing of the button is there.  Correlation asks whether the
 *structure* of the widget - its text, its icon, its gradient - is still in
 place, and is indifferent to the brightness changes a hover highlight or a
-lighting tweak brings.  The colour box is compared on saturation and value
-only, because its hue is whatever colour the painter last picked.
+lighting tweak brings.
 
-The hue bar doubles as the proof that the fingerprint was taken of the
-painting UI at all: a strip of fully saturated colour whose hue sweeps the
-whole spectrum in order is not something the game world, a menu, or a
-desktop produces by accident.
+:func:`looks_like_hue_bar` stays here for setup detection, which anchors on
+the hue bar when it looks for the painting UI on a fresh screen.
 """
 
 from __future__ import annotations
@@ -71,11 +70,6 @@ class WatchedRegion:
 
     name: str
     rect: ScreenRect
-    # Compared on saturation and value only: the colour box shows the hue
-    # the painter last picked, which changes with every colour group.
-    hue_invariant: bool = False
-    # Must look like the hue bar for a fingerprint taken from it to count.
-    is_hue_bar: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,22 +92,11 @@ def _downsampled(image: "Image") -> "Image":
     return image.reduce(factor) if factor > 1 else image
 
 
-def region_signature(image: "Image", *, hue_invariant: bool = False) -> np.ndarray:
-    """The feature vector a widget is recognised by.
-
-    RGB of a downsampled copy, or saturation and value for a widget whose
-    hue is expected to change.
-    """
+def region_signature(image: "Image") -> np.ndarray:
+    """The feature vector a widget is recognised by: RGB of a downsampled copy."""
 
     pixels = np.asarray(_downsampled(image.convert("RGB")), dtype=np.float32) / 255.0
-    if not hue_invariant:
-        return pixels.ravel()
-    brightest = pixels.max(axis=2)
-    darkest = pixels.min(axis=2)
-    saturation = np.where(
-        brightest > 0.0, (brightest - darkest) / np.maximum(brightest, 1e-6), 0.0
-    )
-    return np.concatenate([saturation.ravel(), brightest.ravel()]).astype(np.float32)
+    return pixels.ravel()
 
 
 def signature_similarity(reference: np.ndarray, current: np.ndarray) -> float:
@@ -208,10 +191,7 @@ class PaintingUiGuard:
         """
 
         regions: list[WatchedRegion] = []
-        for name, hue_invariant, is_hue_bar in (
-            ("clear_button", False, False),
-            ("save_button", False, False),
-        ):
+        for name in ("clear_button", "save_button"):
             rect = getattr(target, name, None)
             if rect is None:
                 continue
@@ -221,11 +201,7 @@ class PaintingUiGuard:
                 )
             except (TypeError, ValueError, AttributeError):
                 continue
-            regions.append(
-                WatchedRegion(
-                    name, screen_rect, hue_invariant=hue_invariant, is_hue_bar=is_hue_bar
-                )
-            )
+            regions.append(WatchedRegion(name, screen_rect))
         return cls(regions) if regions else None
 
     @property
@@ -239,22 +215,15 @@ class PaintingUiGuard:
     def arm(self, capture: CaptureFunction) -> bool:
         """Take the fingerprint from the screen as it is now.
 
-        Returns False, and stays unarmed, when the capture does not show the
-        painting UI - judged by the hue bar, when one is watched.  A guard
-        armed on the game world would do the opposite of its job: pause the
-        moment the sign is opened.
+        Nothing watched today proves the capture shows the painting UI (the
+        hue bar used to), so the fingerprint is taken on trust and this
+        returns True; the job starts with the sign open, and the guard's
+        work is noticing when it goes.  A caller still checks the result so
+        a proof can come back without changing the painter.
         """
 
-        captures = {region.name: capture(region.rect) for region in self._regions}
-        for region in self._regions:
-            if region.is_hue_bar and not looks_like_hue_bar(captures[region.name]):
-                self._signatures = None
-                return False
         self._signatures = {
-            region.name: region_signature(
-                captures[region.name], hue_invariant=region.hue_invariant
-            )
-            for region in self._regions
+            region.name: region_signature(capture(region.rect)) for region in self._regions
         }
         return True
 
@@ -275,9 +244,7 @@ class PaintingUiGuard:
         scores: dict[str, float] = {}
         missing: list[str] = []
         for region in self._regions:
-            current = region_signature(
-                capture(region.rect), hue_invariant=region.hue_invariant
-            )
+            current = region_signature(capture(region.rect))
             score = signature_similarity(signatures[region.name], current)
             scores[region.name] = score
             if score < self._minimum:

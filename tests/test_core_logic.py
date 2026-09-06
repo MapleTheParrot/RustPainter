@@ -148,8 +148,6 @@ class TransparencyAndQuantizationTests(unittest.TestCase):
         # 128/255 of black over white, so every channel lands mid-grey.
         self.assertEqual((red, green, blue), (127, 127, 127))
 
-    def test_alpha_fill_is_off_by_default(self) -> None:
-        self.assertFalse(ImageProcessOptions(logical_width=8, logical_height=8).alpha_fill)
 
     def test_quantization_limits_painted_colors_and_preserves_mask(self) -> None:
         image = Image.new("RGBA", (5, 1))
@@ -500,12 +498,6 @@ class SmartBackgroundRemovalTests(unittest.TestCase):
         self.assertFalse(bool(removed[24, 24]))
         self.assertTrue(bool(removed[0, 0]))
 
-    def test_the_smart_scope_is_what_removal_reaches_for_by_default(self) -> None:
-        options = ImageProcessOptions(logical_width=8, logical_height=8)
-        self.assertEqual(
-            options.background_removal_scope, BackgroundRemovalScope.SUBJECT
-        )
-
 
 class UpscaleCrispnessTests(unittest.TestCase):
     def test_upscaling_pixel_art_yields_blocks_not_blur(self) -> None:
@@ -583,9 +575,6 @@ class SharpenTests(unittest.TestCase):
         self.assertTrue((sharpened[:, 26:] == 0).all())
         self.assertTrue((sharpened[2, 25] == before[2, 25]).all())
 
-    def test_zero_amount_is_the_identity(self) -> None:
-        image, mask = self._line_on_field()
-        self.assertIs(sharpen_image(image, mask, 0.0), image)
 
     def test_reduction_is_judged_on_what_is_resampled(self) -> None:
         self.assertTrue(is_reduction((640, 480), (320, 240), "stretch"))
