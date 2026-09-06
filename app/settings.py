@@ -194,8 +194,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     },
     "hotkeys": {
         "start_resume": "CTRL+ALT+S",
-        "abort": "CTRL+ALT+X",
-        "toggle_boxes": "CTRL+ALT+B",
+        "abort": "CTRL+ALT+B",
+        "toggle_boxes": "CTRL+ALT+O",
     },
     "safety": {
         "countdown_seconds": 3,

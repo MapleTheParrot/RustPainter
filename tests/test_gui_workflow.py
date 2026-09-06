@@ -186,7 +186,7 @@ def test_hotkey_recorder_waits_for_enter_before_committing(
 
 
 def test_show_boxes_hotkey_toggles_the_calibration_checkbox(window: MainWindow) -> None:
-    assert window.toggle_boxes_hotkey_combo.currentText() == "CTRL+ALT+B"
+    assert window.toggle_boxes_hotkey_combo.currentText() == "CTRL+ALT+O"
     assert window.show_calibration_check.isChecked()
 
     window._hotkey_toggle_boxes()
@@ -5211,4 +5211,3 @@ def test_switching_sessions_stops_a_paused_job_and_keeps_its_place(
     assert painter.aborted == ["switched paint sessions"]
     window._painter = None
     qtbot.waitUntil(lambda: window._image_path == small_path, timeout=5000)
-

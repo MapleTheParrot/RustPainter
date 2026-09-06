@@ -70,7 +70,7 @@ TUTORIAL_STEPS: tuple[TutorialStep, ...] = (
     TutorialStep(
         "Start with a quick test",
         "Try a small image first. Click Paint, switch back to Rust during the "
-        "countdown, and use Ctrl+Alt+S again to pause or resume. Ctrl+Alt+X "
+        "countdown, and use Ctrl+Alt+S again to pause or resume. Ctrl+Alt+B "
         "stops the job. You can record different shortcuts in Safety settings.",
         "tutorial-start-painting",
     ),

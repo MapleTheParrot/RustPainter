@@ -3180,7 +3180,7 @@ class MainWindow(QMainWindow):
         start_row.addWidget(self.start_button, 1)
         start_row.addWidget(self.sessions_button)
         run_buttons = QHBoxLayout()
-        self.abort_button = QPushButton("Stop  •  CTRL+ALT+X")
+        self.abort_button = QPushButton("Stop  •  CTRL+ALT+B")
         self.abort_button.setObjectName("danger")
         self._set_icon(self.abort_button, "abort", ON_ACCENT, size=16)
         run_buttons.addWidget(self.abort_button)
@@ -3812,8 +3812,8 @@ class MainWindow(QMainWindow):
             "The anti-AFK break closes the sign on purpose and is exempt."
         )
         self.start_hotkey_combo = self._hotkey_edit("CTRL+ALT+S")
-        self.abort_hotkey_combo = self._hotkey_edit("CTRL+ALT+X")
-        self.toggle_boxes_hotkey_combo = self._hotkey_edit("CTRL+ALT+B")
+        self.abort_hotkey_combo = self._hotkey_edit("CTRL+ALT+B")
+        self.toggle_boxes_hotkey_combo = self._hotkey_edit("CTRL+ALT+O")
         safety_form.addRow("Countdown", self.countdown_spin)
         safety_form.addRow("Focus guard", self.focus_guard_check)
         safety_form.addRow("Focus recovery", self.auto_focus_resume_check)
@@ -7132,10 +7132,10 @@ class MainWindow(QMainWindow):
                 str(hotkeys.get("start_resume", "CTRL+ALT+S"))
             )
             self.abort_hotkey_combo.setCurrentText(
-                str(hotkeys.get("abort", "CTRL+ALT+X"))
+                str(hotkeys.get("abort", "CTRL+ALT+B"))
             )
             self.toggle_boxes_hotkey_combo.setCurrentText(
-                str(hotkeys.get("toggle_boxes", "CTRL+ALT+B"))
+                str(hotkeys.get("toggle_boxes", "CTRL+ALT+O"))
             )
             brush_shape = str(settings.get("painting", {}).get("brush_shape", "auto"))
             index = self.brush_shape_combo.findData(brush_shape)

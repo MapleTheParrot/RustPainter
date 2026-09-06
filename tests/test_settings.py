@@ -213,8 +213,8 @@ def test_hotkey_defaults_work_without_a_function_key_row() -> None:
 
     assert DEFAULT_SETTINGS["hotkeys"] == {
         "start_resume": "CTRL+ALT+S",
-        "abort": "CTRL+ALT+X",
-        "toggle_boxes": "CTRL+ALT+B",
+        "abort": "CTRL+ALT+B",
+        "toggle_boxes": "CTRL+ALT+O",
     }
 
 
@@ -339,4 +339,3 @@ def test_checking_each_color_is_off_by_default_and_reading_picks_back_is_on() ->
         {"painting": {"confirm_strokes": False, "confirm_max_rounds": 2}}
     )
     assert off.confirm_strokes is False and off.confirm_max_rounds == 2
-

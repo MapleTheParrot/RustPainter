@@ -120,8 +120,8 @@ def is_supported_hotkey(value: object) -> bool:
 @dataclass(frozen=True, slots=True)
 class HotkeyBindings:
     start_resume: HotkeySpec | int | str = "CTRL+ALT+S"
-    abort: HotkeySpec | int | str = "CTRL+ALT+X"
-    toggle_boxes: HotkeySpec | int | str = "CTRL+ALT+B"
+    abort: HotkeySpec | int | str = "CTRL+ALT+B"
+    toggle_boxes: HotkeySpec | int | str = "CTRL+ALT+O"
 
     def normalized(self) -> "HotkeyBindings":
         return HotkeyBindings(
@@ -134,8 +134,8 @@ class HotkeyBindings:
     def from_mapping(cls, values: Mapping[str, int | str | HotkeySpec]) -> "HotkeyBindings":
         return cls(
             start_resume=values.get("start_resume", "CTRL+ALT+S"),
-            abort=values.get("abort", "CTRL+ALT+X"),
-            toggle_boxes=values.get("toggle_boxes", "CTRL+ALT+B"),
+            abort=values.get("abort", "CTRL+ALT+B"),
+            toggle_boxes=values.get("toggle_boxes", "CTRL+ALT+O"),
         )
 
 
