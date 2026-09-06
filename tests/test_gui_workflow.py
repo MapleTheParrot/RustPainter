@@ -2759,24 +2759,16 @@ def test_start_hotkey_toggles_a_running_job_to_paused(window: MainWindow) -> Non
     assert paused == ["global start/pause hotkey"]
 
 
-def test_anti_afk_hotkey_does_not_turn_off_anti_afk_for_movement(
-    window: MainWindow, qtbot
-) -> None:
-    assert window.anti_afk_hotkey_combo.currentText() == "CTRL+ALT+K"
+def test_anti_afk_is_on_by_default_and_has_no_hotkey(window: MainWindow) -> None:
+    """The break is part of every paint job, not a mode: it is on by default,
+    only the settings switch changes it, and no global hotkey or movement
+    listener toggles it (both were tried and taken out again)."""
+
     assert window.anti_afk_check.isChecked()
-
-    window._hotkey_toggle_anti_afk_immediate()
-    qtbot.waitUntil(lambda: not window.anti_afk_check.isChecked())
-    assert window._status_overlay_text() == "IDLE"
-
-    window._hotkey_toggle_anti_afk_immediate()
-    qtbot.waitUntil(window.anti_afk_check.isChecked)
-    assert window.statusBar().currentMessage() == "ANTI-AFK mode"
-
-    # Player movement never changes the preference. The input listener that
-    # used to disable it is intentionally absent.
+    assert not hasattr(window, "anti_afk_hotkey_combo")
+    assert not hasattr(window, "_hotkey_toggle_anti_afk_immediate")
     assert not hasattr(window, "_hotkey_movement_immediate")
-    assert window.anti_afk_check.isChecked()
+    assert window._status_overlay_text() == "IDLE"
 
 
 def test_plan_recalculation_shows_pending_feedback(

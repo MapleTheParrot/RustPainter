@@ -121,13 +121,11 @@ def is_supported_hotkey(value: object) -> bool:
 class HotkeyBindings:
     start_resume: HotkeySpec | int | str = "CTRL+ALT+S"
     abort: HotkeySpec | int | str = "CTRL+ALT+X"
-    anti_afk: HotkeySpec | int | str = "CTRL+ALT+K"
 
     def normalized(self) -> "HotkeyBindings":
         return HotkeyBindings(
             HotkeySpec.parse(self.start_resume),
             HotkeySpec.parse(self.abort),
-            HotkeySpec.parse(self.anti_afk),
         )
 
     @classmethod
@@ -135,7 +133,6 @@ class HotkeyBindings:
         return cls(
             start_resume=values.get("start_resume", "CTRL+ALT+S"),
             abort=values.get("abort", "CTRL+ALT+X"),
-            anti_afk=values.get("anti_afk", "CTRL+ALT+K"),
         )
 
 
@@ -163,13 +160,12 @@ class GlobalHotkeyManager:
     another queued bridge) instead of touching widgets directly.
     """
 
-    _IDS = {"start_resume": 0xB100, "abort": 0xB102, "anti_afk": 0xB103}
+    _IDS = {"start_resume": 0xB100, "abort": 0xB102}
 
     def __init__(
         self,
         on_start_resume: Callable[[], None] | None = None,
         on_abort: Callable[[], None] | None = None,
-        on_anti_afk: Callable[[], None] | None = None,
         *,
         bindings: HotkeyBindings | Mapping[str, int | str | HotkeySpec] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
@@ -184,7 +180,6 @@ class GlobalHotkeyManager:
         self._callbacks: dict[str, Callable[[], None] | None] = {
             "start_resume": on_start_resume,
             "abort": on_abort,
-            "anti_afk": on_anti_afk,
         }
         self._on_error = on_error
         self._thread: threading.Thread | None = None
@@ -213,13 +208,11 @@ class GlobalHotkeyManager:
         *,
         on_start_resume: Callable[[], None] | None = None,
         on_abort: Callable[[], None] | None = None,
-        on_anti_afk: Callable[[], None] | None = None,
     ) -> None:
         with self._lock:
             self._callbacks.update(
                 start_resume=on_start_resume,
                 abort=on_abort,
-                anti_afk=on_anti_afk,
             )
 
     def start(self, timeout: float = 2.0) -> bool:
@@ -289,7 +282,6 @@ class GlobalHotkeyManager:
         return (
             ("start_resume", normalized.start_resume),
             ("abort", normalized.abort),
-            ("anti_afk", normalized.anti_afk),
         )  # type: ignore[return-value]
 
     def _message_loop(self) -> None:
@@ -325,10 +317,9 @@ class GlobalHotkeyManager:
             with self._lock:
                 self._running = True
             LOGGER.info(
-                "Global hotkeys registered: start/pause=%s abort=%s anti-AFK=%s",
+                "Global hotkeys registered: start/pause=%s abort=%s",
                 self.bindings.start_resume,
                 self.bindings.abort,
-                self.bindings.anti_afk,
             )
             self._started.set()
 
