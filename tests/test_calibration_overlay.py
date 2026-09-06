@@ -85,16 +85,16 @@ def test_finished_overlay_resize_is_saved_to_the_current_profile(
     window.show_calibration_check.setChecked(False)
     profile = window._current_profile
     assert profile is not None
-    profile.color_box = Rect(100, 100, 80, 80)
+    profile.hex_color_box = Rect(100, 100, 80, 80)
     profile.metadata["ui_reference"] = {"path": "old.png"}
     profile.metadata["color_correction"] = {"old": True}
     window._current_profile = window._profile_store.save(profile)
 
     replacement = Rect(95, 100, 85, 90)
-    window._resize_calibration_rectangle("Color box", replacement)
+    window._resize_calibration_rectangle("Hex color box", replacement)
 
     stored = window._profile_store.require(profile.id)
-    assert stored.color_box == replacement
+    assert stored.hex_color_box == replacement
     assert "ui_reference" not in stored.metadata
     assert "color_correction" not in stored.metadata
     window.close()

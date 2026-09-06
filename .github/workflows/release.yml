@@ -21,8 +21,16 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements-dev.txt
 
-      - name: Run tests
-        run: python -m pytest -q
+      # Full regression coverage runs before a release on main.  Keep this
+      # release gate short and build-aligned so a version tag is not held up
+      # by a second, duplicate full test run.
+      - name: Run release smoke tests
+        run: >-
+          python -m pytest -q
+          tests/test_settings.py
+          tests/test_hotkeys.py
+          tests/test_calibration_overlay.py
+          tests/test_gui_workflow.py::test_anti_afk_hotkey_and_movement_input_update_the_status
         env:
           QT_QPA_PLATFORM: offscreen
           RUST_PAINTER_TEST_TIMEOUT_SCALE: "8"

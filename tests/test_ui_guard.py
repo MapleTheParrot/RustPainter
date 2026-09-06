@@ -68,9 +68,9 @@ class FakeScreen:
         size = (rect.width, rect.height)
         if not self.open:
             return world(*size, seed=self.captures)
-        if rect == self.target.hue_bar:
+        if rect == getattr(self.target, "hue_bar", None):
             return rainbow(*size)
-        if rect == self.target.color_box:
+        if rect == getattr(self.target, "color_box", None):
             return sv_box(rect.width, self.hue).resize(size)
         if rect == getattr(self.target, "save_button", None):
             return button(rect.width, rect.height, "SAVE")

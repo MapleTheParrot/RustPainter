@@ -10,8 +10,6 @@ from PIL import Image, ImageDraw
 
 import app.painter as painter_module
 from app.color_calibration import ColorCorrectionModel
-from app.color_mapping import map_rgb_to_picker, picker_points_to_rgb
-from app.color_swatch import SwatchReading
 from app.input_controller import DryRunInputController, MockInputController
 from app.models import ColorGroup, PaintPlan, ScreenRect, Stroke
 from app.paint_timing import (
@@ -29,8 +27,7 @@ def _profile(*, canvas_width: int = 400) -> CalibrationProfile:
     return CalibrationProfile.new(
         "Test",
         canvas=ScreenRect(100, 100, canvas_width, 80),
-        color_box=ScreenRect(600, 100, 100, 100),
-        hue_bar=ScreenRect(720, 100, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
         circle_brush_button=ScreenRect(760, 100, 20, 20),
         square_brush_button=ScreenRect(790, 100, 20, 20),
     )
@@ -52,7 +49,6 @@ def _settings(**overrides: object) -> PainterSettings:
         # off the panel, capture the screen; the tests that exercise them
         # turn them on against a simulated sign.
         "confirm_strokes": False,
-        "verify_color_picks": False,
     }
     values.update(overrides)
     return PainterSettings(**values)  # type: ignore[arg-type]
@@ -239,8 +235,7 @@ def _sized_profile(name: str, *, sign_rows: int = 320) -> CalibrationProfile:
     profile = CalibrationProfile.new(
         name,
         canvas=ScreenRect(100, 100, 640, 320),
-        color_box=ScreenRect(600, 500, 100, 100),
-        hue_bar=ScreenRect(720, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
         brush_size_box=ScreenRect(800, 100, 60, 24),
         circle_brush_button=ScreenRect(900, 100, 20, 20),
         square_brush_button=ScreenRect(930, 100, 20, 20),
@@ -331,7 +326,13 @@ def test_brush_size_is_committed_by_clearing_the_field_and_pressing_enter() -> N
     # Old contents go from both sides of the caret, wherever the click put it.
     # The period arrives as the raw OEM virtual-key code, stringified by the
     # event recorder.
-    assert keys == ["BACKSPACE"] * 6 + ["DELETE"] * 6 + ["1", "0", str(0xBE), "5", "ENTER"]
+    assert keys == (
+        ["BACKSPACE"] * 6
+        + ["DELETE"] * 6
+        + ["1", "0", str(0xBE), "5", "ENTER"]
+        # The group's color follows, typed into the hex field.
+        + list("2850A0")
+    )
     box = profile.brush_size_box
     assert any(
         event.kind == "move"
@@ -342,8 +343,20 @@ def test_brush_size_is_committed_by_clearing_the_field_and_pressing_enter() -> N
     )
 
 
+def _typed_keys(controller: MockInputController) -> str:
+    """Every character the painter typed, in order."""
+
+    return "".join(
+        event.value
+        for event in controller.events
+        if event.kind == "key_down"
+        and isinstance(event.value, str)
+        and len(event.value) == 1
+    )
+
+
 def test_brush_sizing_never_disturbs_the_selected_color() -> None:
-    """Typing a number cannot repaint the picker, so the group color stands."""
+    """Typing a size cannot retype the hex field, so the group color stands."""
 
     controller = MockInputController()
     profile = _sized_profile("Color safe")
@@ -357,25 +370,9 @@ def test_brush_sizing_never_disturbs_the_selected_color() -> None:
     assert painter.start(plan, profile, _settings(apply_brush_size=True))
     assert painter.wait(_t(2.0))
 
-    expected = map_rgb_to_picker(
-        (40, 80, 160),
-        profile.hue_bar,
-        profile.color_box,
-        hue_direction="bottom_to_top",
-        saturation_direction="left_low",
-        value_direction="top_bright",
-    ).hue
-    hue_moves = [
-        (event.x, event.y)
-        for event in controller.events
-        if event.kind == "move"
-        and event.x is not None
-        and event.y is not None
-        and profile.hue_bar.contains(event.x, event.y)
-    ]
-    # Exactly one hue selection: the old search picked a temporary magenta
-    # first and had to re-select the real color afterwards.
-    assert hue_moves == [tuple(round(value) for value in expected)]
+    # Exactly one color selection: the group's color is typed into the hex
+    # field once, and the sizes typed around it never retype it.
+    assert _typed_keys(controller).count("2850A0") == 1
 
 
 def test_optimized_plan_switches_brush_size() -> None:
@@ -478,7 +475,7 @@ def test_multi_size_plan_requires_brush_sizing_calibration() -> None:
         painter.configure(plan, _profile(), _settings())
 
 
-def test_profile_color_correction_changes_picker_command() -> None:
+def test_profile_color_correction_changes_the_typed_color() -> None:
     controller = MockInputController()
     profile = _profile()
     model = ColorCorrectionModel(
@@ -502,20 +499,9 @@ def test_profile_color_correction_changes_picker_command() -> None:
     assert painter.start(plan, profile, _settings())
     assert painter.wait(_t(2.0))
 
-    color_box_moves = [
-        event
-        for event in controller.events
-        if event.kind == "move"
-        and event.x is not None
-        and event.y is not None
-        and 600 <= event.x < 700
-        and 100 <= event.y < 200
-    ]
-    assert color_box_moves
-    # The measured material halves brightness, so desired mid-gray requires a
-    # full-value white picker command at the top of the S/V box - pulled 2%
-    # inside the widget, because Rust ignores clicks on its outermost pixels.
-    assert color_box_moves[0].y == 102
+    # The measured material halves brightness, so a desired mid-gray has to be
+    # asked for as white.
+    assert "FFFFFF" in _typed_keys(controller)
 
 
 def test_pause_holds_progress_then_resume_completes() -> None:
@@ -630,7 +616,13 @@ def test_anti_afk_break_saves_jumps_reopens_and_reselects_the_color() -> None:
 
     events = input_controller.events
     kinds = [(event.kind, event.x, event.y, event.value) for event in events]
-    keys = [index for index, event in enumerate(events) if event.kind == "key_down"]
+    # Only the break's own keys; the hex digits of the plan's one color
+    # (DC2814) are typed too, and none of them is E.
+    keys = [
+        index
+        for index, event in enumerate(events)
+        if event.kind == "key_down" and event.value in {"SPACE", "E"}
+    ]
     assert [events[index].value for index in keys] == ["SPACE", "E"], kinds
     for index in keys[:1]:
         # Save was clicked, at its centre, before the jump ...
@@ -642,14 +634,14 @@ def test_anti_afk_break_saves_jumps_reopens_and_reselects_the_color() -> None:
         ]
         assert save_moves, kinds
         # ... and after it the sign was reopened with E, with no mouse event
-        # in between, then the color was picked again (a move into the hue
-        # bar) before the next stroke.
+        # in between, then the color was selected again (a move into the hex
+        # color field) before the next stroke.
         after = events[index + 1 :]
         assert after[0].kind == "key_up", kinds
         assert (after[1].kind, after[1].value) == ("key_down", "E"), kinds
         assert after[2].kind == "key_up", kinds
         reselect = next(event for event in after[3:] if event.kind == "move")
-        assert 720 <= reselect.x < 732, kinds
+        assert 1200 <= reselect.x < 1280, kinds
     assert not input_controller.held_buttons
 
 
@@ -693,7 +685,13 @@ def test_anti_afk_save_click_does_not_trip_the_mouse_guard() -> None:
     assert painter.wait(_t(30.0))
     assert painter.state is PainterState.COMPLETED, painter.state_reason
     assert painter.progress.completed_strokes == 4
-    keys = [e.value for e in input_controller.events if e.kind == "key_down"]
+    # Only the break's own keys; the hex digits of the plan's one color
+    # (DC2814) are typed too, and none of them is E.
+    keys = [
+        e.value
+        for e in input_controller.events
+        if e.kind == "key_down" and e.value in {"SPACE", "E"}
+    ]
     assert keys and keys == ["SPACE", "E"] * (len(keys) // 2), keys
 
 
@@ -711,7 +709,10 @@ def test_anti_afk_needs_the_save_button_only_for_real_input() -> None:
     painter.start(_dot_plan(3), _profile(), _settings(anti_afk_enabled=True, anti_afk_interval_seconds=0.01))
     assert painter.wait(_t(2.0))
     assert painter.state is PainterState.COMPLETED
-    assert not any(event.kind == "key_down" for event in input_controller.events)
+    assert not any(
+        event.kind == "key_down" and event.value in {"SPACE", "E"}
+        for event in input_controller.events
+    )
 
 
 def test_abort_stops_queued_strokes_and_releases_mouse() -> None:
@@ -767,7 +768,7 @@ def test_pause_during_drag_restarts_unfinished_stroke() -> None:
         event.kind == "mouse_down" for event in input_controller.events
     )
     assert painter.state is PainterState.COMPLETED
-    assert mouse_down_count >= 6  # color is reselected, then the stroke restarts
+    assert mouse_down_count >= 5  # color is reselected, then the stroke restarts
     assert not input_controller.held_buttons
 
 
@@ -1225,8 +1226,7 @@ def _calibrating_profile(name: str) -> CalibrationProfile:
     return CalibrationProfile.new(
         name,
         canvas=ScreenRect(100, 100, 640, 320),
-        color_box=ScreenRect(600, 500, 100, 100),
-        hue_bar=ScreenRect(720, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
         brush_size_box=ScreenRect(800, 100, 60, 24),
         clear_button=ScreenRect(880, 100, 24, 24),
         circle_brush_button=ScreenRect(920, 100, 20, 20),
@@ -1446,8 +1446,7 @@ def test_brush_measurement_fits_the_sign_it_probes() -> None:
     profile = CalibrationProfile.new(
         "Measure me",
         canvas=ScreenRect(100, 100, 640, 320),
-        color_box=ScreenRect(600, 500, 100, 100),
-        hue_bar=ScreenRect(720, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
         brush_size_box=ScreenRect(800, 100, 60, 24),
         circle_brush_button=ScreenRect(900, 100, 20, 20),
         square_brush_button=ScreenRect(930, 100, 20, 20),
@@ -1484,8 +1483,7 @@ def test_brush_measurement_probes_around_the_brush_the_plan_needs() -> None:
     profile = CalibrationProfile.new(
         "Bracketed",
         canvas=ScreenRect(100, 100, 640, 320),
-        color_box=ScreenRect(600, 500, 100, 100),
-        hue_bar=ScreenRect(720, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
         brush_size_box=ScreenRect(800, 100, 60, 24),
         circle_brush_button=ScreenRect(900, 100, 20, 20),
         square_brush_button=ScreenRect(930, 100, 20, 20),
@@ -1525,8 +1523,7 @@ def test_brush_measurement_reports_a_size_field_that_ignores_typing() -> None:
     profile = CalibrationProfile.new(
         "Deaf field",
         canvas=ScreenRect(100, 100, 640, 320),
-        color_box=ScreenRect(600, 500, 100, 100),
-        hue_bar=ScreenRect(720, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
         brush_size_box=ScreenRect(800, 100, 60, 24),
         circle_brush_button=ScreenRect(900, 100, 20, 20),
         square_brush_button=ScreenRect(930, 100, 20, 20),
@@ -1582,8 +1579,7 @@ def test_one_cell_overlap_tapers_from_half_a_texel_to_a_quarter() -> None:
     model = fit_brush_size_model([(size, size / 320.0) for size in (60, 30, 12)])
     target = PaintingTarget(
         canvas=ScreenRect(100, 100, 640, 320),
-        color_box=ScreenRect(600, 500, 100, 100),
-        hue_bar=ScreenRect(720, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
     )
 
     def texels(plan_width: int, plan_height: int) -> float:
@@ -1611,8 +1607,7 @@ def test_native_resolution_types_a_size_barely_over_one() -> None:
     model = fit_brush_size_model([(size, size / 320.0) for size in (60, 30, 12)])
     target = PaintingTarget(
         canvas=ScreenRect(100, 100, 640, 320),
-        color_box=ScreenRect(600, 500, 100, 100),
-        hue_bar=ScreenRect(720, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
     )
     plan = PaintPlan(640, 320, ())
 
@@ -1663,8 +1658,7 @@ def test_row_sized_brush_covers_cell_width_by_stroke_extension() -> None:
     )
     target = PaintingTarget(
         canvas=ScreenRect(100, 100, 640, 320),
-        color_box=ScreenRect(600, 500, 100, 100),
-        hue_bar=ScreenRect(720, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
     )
     plan = PaintPlan(64, 32, ())
 
@@ -1726,8 +1720,7 @@ def test_measured_rendering_bias_shifts_artwork_strokes_the_other_way() -> None:
     profile = CalibrationProfile.new(
         "Biased sign",
         canvas=ScreenRect(100, 100, 640, 320),
-        color_box=ScreenRect(600, 500, 100, 100),
-        hue_bar=ScreenRect(720, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
         brush_size_box=ScreenRect(800, 100, 60, 24),
         circle_brush_button=ScreenRect(900, 100, 20, 20),
         square_brush_button=ScreenRect(930, 100, 20, 20),
@@ -1929,16 +1922,16 @@ def test_a_long_drag_at_top_speed_is_paced_by_the_texel() -> None:
     ((drag, _),) = _canvas_presses(controller)
     # 399 px at the capped 250 texels/s, not at 2200 px/s.
     assert drag >= 399 / LONG_DRAG_MAX_TEXELS_PER_SECOND * 0.9
-    # The canvas press is the fourth (brush and two picker clicks come first), and the
-    # 8 px step was brought down to the texel.
-    moves = _moves_during_press(controller, 3)
+    # The canvas press is the third (the brush and the hex field come first),
+    # and the 8 px step was brought down to the texel.
+    moves = _moves_during_press(controller, 2)
     assert len(moves) >= 399
     assert all(abs(b[0] - a[0]) <= 1 for a, b in zip(moves, moves[1:]))
     assert moves[-1][0] - moves[0][0] >= 398
 
 
 def test_delays_under_the_frame_floor_are_run_at_the_floor() -> None:
-    """Zero between the picker clicks or between strokes is run as a frame's
+    """Zero after the color field or between strokes is run as a frame's
     worth - the game would not see the click otherwise - whatever the preset
     says."""
 
@@ -1951,9 +1944,8 @@ def test_delays_under_the_frame_floor_are_run_at_the_floor() -> None:
     assert painter.wait(_t(5.0))
     assert painter.state is PainterState.COMPLETED
 
-    _brush, hue, saturation_value, first_dab, second_dab = controller.presses
-    assert saturation_value[0] - hue[2] >= SETTLE_FLOOR_SECONDS * 0.9
-    assert first_dab[0] - saturation_value[2] >= SETTLE_FLOOR_SECONDS * 0.9
+    _brush, hex_field, first_dab, second_dab = controller.presses
+    assert first_dab[0] - hex_field[2] >= SETTLE_FLOOR_SECONDS * 0.9
     assert second_dab[0] - first_dab[2] >= STROKE_GAP_FLOOR_SECONDS * 0.9
 
 
@@ -2473,7 +2465,11 @@ def test_the_anti_afk_break_closing_the_sign_does_not_trip_the_ui_guard() -> Non
     # Real input runs every wait at the game's frame floor, so a stroke and
     # its gap outrun the half-second interval and the break recurs; each one
     # closed the sign and the guard let every one of them.
-    keys = [event.value for event in controller.events if event.kind == "key_down"]
+    keys = [
+        event.value
+        for event in controller.events
+        if event.kind == "key_down" and event.value in {"SPACE", "E"}
+    ]
     assert keys and keys == ["SPACE", "E"] * (len(keys) // 2), keys
 
 
@@ -2505,7 +2501,11 @@ def test_a_sign_that_does_not_reopen_after_the_break_pauses_the_job() -> None:
     )
     assert _wait_until(lambda: painter.state is PainterState.PAUSED, timeout=10.0)
     assert "did not reopen" in painter.state_reason
-    keys = [event.value for event in controller.events if event.kind == "key_down"]
+    keys = [
+        event.value
+        for event in controller.events
+        if event.kind == "key_down" and event.value in {"SPACE", "E"}
+    ]
     assert keys == ["SPACE", "E"], keys
     events_at_pause = len(controller.events)
 
@@ -2765,7 +2765,7 @@ _BARE = (96, 96, 96)
 def _forgetful_sign(
     controller: MockInputController,
     canvas: ScreenRect,
-    hue_bar: ScreenRect,
+    hex_color_box: ScreenRect,
     plan: PaintPlan,
     *,
     drop_every: int,
@@ -2778,8 +2778,8 @@ def _forgetful_sign(
     it and every cell the cursor crosses before the release.  Replaying the
     recorded events on each capture keeps it honest about what the painter
     actually did, repaints included; the color a press paints is the plan's
-    next color each time the hue bar is clicked.  Returns the capture and a
-    function giving the cells currently painted.
+    next color each time the hex color field is clicked.  Returns the capture
+    and a function giving the cells currently painted.
     """
 
     cell_w = canvas.width / plan.width
@@ -2811,9 +2811,9 @@ def _forgetful_sign(
             elif event.kind == "mouse_down":
                 cell = cell_of(position)
                 if cell is None:
-                    # A picker click; the hue bar is visited once per color.
+                    # Off the sign: the hex field is clicked once per color.
                     pressed_on_canvas = False
-                    if hue_bar.contains(*position):
+                    if hex_color_box.contains(*position):
                         color_index = min(color_index + 1, len(colors) - 1)
                     continue
                 presses += 1
@@ -2865,10 +2865,10 @@ def _run_forgetful_sign(*, confirm: bool, drop_every: int = 3):
     controller = MockInputController()
     controller.emits_real_input = True  # type: ignore[misc]
     profile = _profile(canvas_width=400)  # 400x80 canvas: 20x4 cells of 20 px
-    canvas, hue_bar = profile.canvas, profile.hue_bar
+    canvas, hex_color_box = profile.canvas, profile.hex_color_box
     plan = _confirmation_plan()
     capture, painted = _forgetful_sign(
-        controller, canvas, hue_bar, plan, drop_every=drop_every
+        controller, canvas, hex_color_box, plan, drop_every=drop_every
     )
     painter = _impatient(Painter(controller, screen_capture=capture))
     painter._MIN_PRESS_SECONDS = 0.0  # type: ignore[misc]
@@ -2933,170 +2933,6 @@ def test_without_the_check_the_dropped_presses_stay_holes() -> None:
     # Exactly the planned presses went down: nothing was repainted.
     presses = sum(1 for event in painter.input.events if event.kind == "mouse_down")
     assert presses >= planned
-
-
-# ------------------------------------------------- reading color picks back
-
-
-def _picky_sign(
-    controller: MockInputController,
-    profile: CalibrationProfile,
-    plan: PaintPlan,
-    *,
-    swallow_sv,
-    hue_raster_offset: int = 0,
-):
-    """A fake sign and color panel whose picker can swallow clicks.
-
-    The selected color is whatever the last hue-bar click and the last
-    saturation / value click that *registered* say it is, exactly as
-    Rust's is; ``swallow_sv(n)`` decides whether the n-th S/V click (from
-    1) is ignored.  The panel draws the selected color as a flat block
-    right of the hue bar, as Rust does, and every press on the sign paints
-    its cell in the selected color.  Returns the capture and a function
-    giving the cells painted.
-    """
-
-    from app.color_mapping import picker_points_to_rgb
-
-    canvas, hue_bar, color_box = profile.canvas, profile.hue_bar, profile.color_box
-    cell_w = canvas.width / plan.width
-    cell_h = canvas.height / plan.height
-    panel = (21, 21, 12)
-    swatch = ScreenRect(
-        hue_bar.left + hue_bar.width + 2,
-        hue_bar.top,
-        int(hue_bar.width * 1.75),
-        int(hue_bar.height * 0.75),
-    )
-
-    def selected_color(hue_point, sv_point):
-        # Model a live Rust picker whose rendered hue gradient is a few
-        # physical pixels away from its saved calibration rectangle.
-        hue_point = (hue_point[0], hue_point[1] + hue_raster_offset)
-        return picker_points_to_rgb(
-            hue_point,
-            sv_point,
-            hue_bar,
-            color_box,
-            hue_direction="bottom_to_top",
-            saturation_direction="left_low",
-            value_direction="top_bright",
-        )
-
-    def replay():
-        position = (0, 0)
-        hue_point = (hue_bar.left, hue_bar.top)
-        sv_point = (color_box.left, color_box.top)
-        sv_clicks = 0
-        cells: dict[tuple[int, int], tuple[int, int, int]] = {}
-        for event in controller.events:
-            if event.kind == "move" and event.x is not None and event.y is not None:
-                position = (event.x, event.y)
-            elif event.kind == "mouse_down":
-                if hue_bar.contains(*position):
-                    hue_point = position
-                elif color_box.contains(*position):
-                    sv_clicks += 1
-                    if not swallow_sv(sv_clicks):
-                        sv_point = position
-                elif canvas.contains(*position):
-                    cell = (
-                        int((position[0] - canvas.left) // cell_w),
-                        int((position[1] - canvas.top) // cell_h),
-                    )
-                    cells[cell] = selected_color(hue_point, sv_point)
-        return cells, selected_color(hue_point, sv_point)
-
-    def painted() -> dict[tuple[int, int], tuple[int, int, int]]:
-        return replay()[0]
-
-    def capture(rect) -> Image.Image:
-        cells, selected = replay()
-        image = Image.new("RGB", (rect.width, rect.height), panel)
-        draw = ImageDraw.Draw(image)
-
-        def box(r: ScreenRect):
-            return (
-                r.left - rect.left,
-                r.top - rect.top,
-                r.left + r.width - 1 - rect.left,
-                r.top + r.height - 1 - rect.top,
-            )
-
-        draw.rectangle(box(canvas), fill=_BARE)
-        for (x, y), color in cells.items():
-            draw.rectangle(
-                box(
-                    ScreenRect(
-                        canvas.left + round(x * cell_w),
-                        canvas.top + round(y * cell_h),
-                        round(cell_w),
-                        round(cell_h),
-                    )
-                ),
-                fill=color,
-            )
-        draw.rectangle(box(swatch), fill=selected)
-        return image
-
-    return capture, painted
-
-
-def _three_color_plan() -> PaintPlan:
-    # Three colors that differ in saturation and value as well as hue, so a
-    # swallowed S/V click changes what goes down.
-    colors = ((220, 40, 20), (40, 100, 200), (30, 200, 60))
-    return PaintPlan(
-        20,
-        3,
-        tuple(
-            ColorGroup(color, tuple(Stroke(x, y, x, y) for x in range(20)), 20)
-            for y, color in enumerate(colors)
-        ),
-    )
-
-
-def _run_picky_sign(*, swallow_sv, hue_raster_offset: int = 0):
-    controller = MockInputController()
-    controller.emits_real_input = True  # type: ignore[misc]
-    profile = _profile(canvas_width=400)
-    plan = _three_color_plan()
-    capture, painted = _picky_sign(
-        controller,
-        profile,
-        plan,
-        swallow_sv=swallow_sv,
-        hue_raster_offset=hue_raster_offset,
-    )
-    painter = _impatient(Painter(controller, screen_capture=capture))
-    painter._MIN_PRESS_SECONDS = 0.0  # type: ignore[misc]
-    painter._SWATCH_RECHECK_SECONDS = 0.0  # type: ignore[misc]
-    settings = _settings(
-        verify_color_picks=True,
-        verify_passes=0,
-        require_foreground=False,
-        pause_on_mouse_move=False,
-    )
-    assert painter.start(plan, profile, settings)
-    return painter, painted, plan
-
-
-def _painted_as_planned(cells, plan: PaintPlan) -> bool:
-    """Every planned cell painted, each within the test picker's quantisation
-    of its own color - a 100 px box rounds a channel by a few units."""
-
-    expected = {
-        (stroke.start_x, stroke.start_y): group.color
-        for group in plan.color_groups
-        for stroke in group.strokes
-    }
-    if set(cells) != set(expected):
-        return False
-    return all(
-        max(abs(a - b) for a, b in zip(cells[cell], color)) <= 8
-        for cell, color in expected.items()
-    )
 
 
 def test_matching_saved_grid_skips_full_calibration_and_restores_cached_tuning(
@@ -3236,198 +3072,6 @@ def test_saved_grid_without_proven_detail_size_repeats_the_dab_probe() -> None:
 
     assert painter._reuse_saved_calibration(job) is False
     assert painter.measured_brush_size_model is None
-
-
-def test_every_color_is_read_back_off_the_panel_when_the_clicks_land() -> None:
-    painter, painted, plan = _run_picky_sign(swallow_sv=lambda n: False)
-    assert painter.wait(_t(60.0))
-    assert painter.state is PainterState.COMPLETED, painter.state_reason
-    assert _painted_as_planned(painted(), plan), painted()
-    summary = painter.color_pick_summary
-    assert summary.skipped_reason == ""
-    assert summary.picks == 3
-    assert summary.retried == 0
-    assert summary.failed == 0
-
-
-def test_a_swallowed_picker_click_is_clicked_again_until_the_panel_agrees() -> None:
-    """The locator color's S/V click is the first; the second color's is
-    the third.  Swallowed, it would paint that whole row in the first
-    color."""
-
-    painter, painted, plan = _run_picky_sign(swallow_sv=lambda n: n == 3)
-    assert painter.wait(_t(60.0))
-    assert painter.state is PainterState.COMPLETED, painter.state_reason
-    assert _painted_as_planned(painted(), plan), painted()
-    summary = painter.color_pick_summary
-    assert summary.picks == 3
-    assert summary.retried == 1
-    assert summary.failed == 0
-
-
-def test_a_delayed_picker_retry_recovers_before_pausing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A stale small-scale picker frame should not require a manual resume."""
-
-    painter = Painter(MockInputController())
-    painter._swatch = ScreenRect(740, 100, 12, 12)
-    target = PaintingTarget.from_profile(_profile())
-    stale = SwatchReading((232, 129, 44), 0.0)
-    waits: list[float] = []
-    attempts: list[int] = []
-
-    monkeypatch.setattr(
-        painter,
-        "_interruptible_sleep",
-        lambda seconds, **_kwargs: waits.append(seconds),
-    )
-    monkeypatch.setattr(
-        painter,
-        "_pick_until_shown",
-        lambda *_args, **_kwargs: attempts.append(1) or stale,
-    )
-    # The retried clicks land; this is the same swatch confirmation the real
-    # picker uses before a stroke is allowed.
-    monkeypatch.setattr(painter, "_rescue_nearby_picker_hue", lambda *_args: None)
-
-    assert (
-        painter._recover_delayed_color_pick(
-            (226, 162, 42), target, _settings(), 0, stale
-        )
-        is None
-    )
-    assert attempts == [1]
-    assert waits == [painter._PICK_RECOVERY_DELAY_SECONDS]
-
-
-def test_picker_swatch_corrects_a_small_scale_raster_offset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The swatch identifies offsets in the hue strip and the S/V box."""
-
-    painter = Painter(MockInputController())
-    painter._swatch = ScreenRect(740, 100, 12, 12)
-    target = PaintingTarget.from_profile(_profile())
-    color = (226, 162, 42)
-    hue, sv, expected = painter._picker_plan(color, target, 0.0)
-    shown = picker_points_to_rgb(
-        (hue[0], hue[1] + 3),
-        (sv[0] + 2, sv[1] + 2),
-        target.hue_bar,
-        target.color_box,
-        hue_direction=target.picker_directions.hue,
-        saturation_direction=target.picker_directions.saturation,
-        value_direction=target.picker_directions.value,
-    )
-    clicked: list[tuple[tuple[int, int], tuple[int, int]]] = []
-    monkeypatch.setattr(
-        painter,
-        "_click_picker",
-        lambda hue_point, sv_point, *_args, **_kwargs: clicked.append((hue_point, sv_point)),
-    )
-    monkeypatch.setattr(
-        painter,
-        "_read_selected_color",
-        lambda *_args: SwatchReading(expected, 0.0),
-    )
-
-    assert (
-        painter._correct_picker_geometry_from_swatch(
-            color, target, _settings(), 0, SwatchReading(shown, 0.0)
-        )
-        is None
-    )
-    # The live raster behaved as if each click were three/two pixels farther
-    # into its widgets, so compensate in the opposite direction.
-    assert clicked == [((hue[0], hue[1] - 3), (sv[0] - 2, sv[1] - 2))]
-
-
-def test_a_small_live_hue_raster_shift_is_found_before_painting() -> None:
-    """A UI-scale rounding shift needs a different whole-pixel hue click."""
-
-    painter, painted, plan = _run_picky_sign(
-        swallow_sv=lambda n: False, hue_raster_offset=3
-    )
-    assert painter.wait(_t(60.0))
-    assert painter.state is PainterState.COMPLETED, painter.state_reason
-    # The test deliberately offsets the live gradient, so its exact RGB can
-    # be inside the panel's read-back tolerance rather than the normal
-    # eight-level synthetic-picker tolerance.  Completion proves the nearby
-    # whole-pixel search, rather than a pause or a wrong-color stroke.
-    assert len(painted()) == 60
-    summary = painter.color_pick_summary
-    assert summary.failed == 0
-    assert summary.retried >= 1
-
-
-def test_a_color_the_panel_never_shows_pauses_the_job_for_the_user() -> None:
-    """When the clicks keep failing the job stops before a stroke goes
-    down wrong, says which color, and picks it again once resumed."""
-
-    stuck = {"on": True}
-
-    def swallow(n: int) -> bool:
-        # Every S/V click from the second color's first one on, until released.
-        return stuck["on"] and n >= 3
-
-    painter, painted, plan = _run_picky_sign(swallow_sv=swallow)
-    deadline = time.monotonic() + _t(60.0)
-    while painter.state is not PainterState.PAUSED and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert painter.state is PainterState.PAUSED, painter.state
-    reason = painter.state_reason
-    assert "did not take #" in reason, reason
-    shown = reason.split("did not take #")[1][:6]
-    asked = tuple(int(shown[i : i + 2], 16) for i in (0, 2, 4))
-    assert max(abs(a - b) for a, b in zip(asked, (40, 100, 200))) <= 8, reason
-    # Nothing of the second color went down in the first color's paint.
-    assert all(cell[1] == 0 for cell in painted())
-    assert painter.color_pick_summary.failed == 1
-    stuck["on"] = False
-    assert painter.resume()
-    assert painter.wait(_t(60.0))
-    assert painter.state is PainterState.COMPLETED, painter.state_reason
-    assert _painted_as_planned(painted(), plan), painted()
-
-
-def test_picks_are_not_read_back_when_the_panel_has_no_color_block() -> None:
-    controller = MockInputController()
-    controller.emits_real_input = True  # type: ignore[misc]
-    profile = _profile(canvas_width=400)
-    plan = _three_color_plan()
-    painter = _impatient(Painter(controller, screen_capture=_panel_capture))
-    painter._MIN_PRESS_SECONDS = 0.0  # type: ignore[misc]
-    painter._SWATCH_RECHECK_SECONDS = 0.0  # type: ignore[misc]
-    settings = _settings(
-        verify_color_picks=True,
-        verify_passes=0,
-        require_foreground=False,
-        pause_on_mouse_move=False,
-    )
-    assert painter.start(plan, profile, settings)
-    assert painter.wait(_t(60.0))
-    assert painter.state is PainterState.COMPLETED, painter.state_reason
-    summary = painter.color_pick_summary
-    assert summary.skipped_reason == "no color block found beside the hue bar"
-    assert summary.picks == 0
-
-
-def test_picks_are_not_read_back_when_turned_off() -> None:
-    controller = MockInputController()
-    controller.emits_real_input = True  # type: ignore[misc]
-    painter = _impatient(Painter(controller, screen_capture=_panel_capture))
-    painter._MIN_PRESS_SECONDS = 0.0  # type: ignore[misc]
-    settings = _settings(
-        verify_color_picks=False,
-        verify_passes=0,
-        require_foreground=False,
-        pause_on_mouse_move=False,
-    )
-    assert painter.start(_three_color_plan(), _profile(), settings)
-    assert painter.wait(_t(60.0))
-    assert painter.state is PainterState.COMPLETED
-    assert painter.color_pick_summary.skipped_reason == "turned off"
 
 
 def test_above_normal_priority_context_restores_the_previous_class() -> None:

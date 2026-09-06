@@ -191,8 +191,7 @@ def test_managed_ui_scale_rejects_a_profile_calibrated_at_another_scale(
     profile = Profile.new(
         "Different scale",
         canvas=ScreenRect(10, 10, 400, 200),
-        color_box=ScreenRect(500, 100, 100, 100),
-        hue_bar=ScreenRect(610, 100, 12, 100),
+        hex_color_box=ScreenRect(500, 300, 80, 24),
         circle_brush_button=ScreenRect(650, 100, 20, 20),
         square_brush_button=ScreenRect(680, 100, 20, 20),
         metadata={"rust_ui_scale": 0.75},
@@ -1351,16 +1350,14 @@ def test_required_setup_summary_names_progress_in_plain_language(
     profile = window._current_profile
     assert profile is not None
     profile.canvas = None
-    profile.color_box = None
-    profile.hue_bar = None
+    profile.hex_color_box = None
     profile.brush_size_box = None
     window._refresh_profile_ui()
-    assert window.setup_state_label.text() == "7 required areas remaining"
+    assert window.setup_state_label.text() == "6 required areas remaining"
     assert "canvas" in window.setup_hint_label.text()
 
     profile.canvas = ScreenRect(10, 10, 400, 200)
-    profile.color_box = ScreenRect(600, 100, 120, 120)
-    profile.hue_bar = ScreenRect(730, 100, 20, 120)
+    profile.hex_color_box = ScreenRect(600, 100, 120, 24)
     window._refresh_profile_ui()
     assert window.setup_state_label.text() == "4 required areas remaining"
     assert "size value box" in window.setup_hint_label.text()
@@ -1383,6 +1380,7 @@ def test_detected_setup_populates_required_and_common_optional_regions(
         "canvas": DetectedRegion(ScreenRect(100, 100, 800, 400), 0.86, "test"),
         "color_box": DetectedRegion(ScreenRect(1000, 300, 160, 160), 0.95, "test"),
         "hue_bar": DetectedRegion(ScreenRect(1164, 300, 26, 160), 0.97, "test"),
+        "hex_color_box": DetectedRegion(ScreenRect(1164, 470, 82, 26), 0.58, "test"),
         "brush_size_box": DetectedRegion(ScreenRect(1200, 160, 40, 24), 0.68, "test"),
         "clear_button": DetectedRegion(ScreenRect(20, 20, 50, 50), 0.66, "test"),
         "save_button": DetectedRegion(ScreenRect(1000, 650, 240, 30), 0.62, "test"),
@@ -1394,8 +1392,8 @@ def test_detected_setup_populates_required_and_common_optional_regions(
     profile = window._current_profile
     assert profile is not None
     assert profile.canvas == regions["canvas"].rect
-    assert profile.color_box == regions["color_box"].rect
-    assert profile.hue_bar == regions["hue_bar"].rect
+    # The picker rectangles anchor the detection but are not calibrated.
+    assert profile.hex_color_box == regions["hex_color_box"].rect
     assert profile.brush_size_box == regions["brush_size_box"].rect
     assert profile.clear_button == regions["clear_button"].rect
     assert profile.metadata["auto_setup_confidence"]["canvas"] == 0.86
@@ -1777,8 +1775,7 @@ def test_live_debug_stroke_is_immediately_abortable(
     )
     profile = window._current_profile
     profile.canvas = ScreenRect(100, 100, 400, 80)
-    profile.color_box = ScreenRect(600, 100, 100, 100)
-    profile.hue_bar = ScreenRect(720, 100, 12, 100)
+    profile.hex_color_box = ScreenRect(600, 100, 100, 100)
     window.dry_run_check.setChecked(False)
     window._hotkeys_ready = True
     window._hotkeys = type("LiveHotkeys", (), {"running": True})()
@@ -2263,8 +2260,7 @@ def test_prepare_color_chart_configures_raw_chart_job(
 ) -> None:
     profile = window._current_profile
     profile.canvas = ScreenRect(10, 10, 800, 400)
-    profile.color_box = ScreenRect(820, 10, 120, 120)
-    profile.hue_bar = ScreenRect(950, 10, 20, 120)
+    profile.hex_color_box = ScreenRect(820, 10, 120, 120)
     profile.brush_size_box = ScreenRect(980, 10, 60, 24)
     profile.circle_brush_button = ScreenRect(1050, 10, 24, 24)
     profile.square_brush_button = ScreenRect(1080, 10, 24, 24)
@@ -2310,8 +2306,7 @@ def test_measure_painted_chart_saves_profile_correction(
 ) -> None:
     profile = window._current_profile
     profile.canvas = ScreenRect(10, 10, 800, 400)
-    profile.color_box = ScreenRect(820, 10, 120, 120)
-    profile.hue_bar = ScreenRect(950, 10, 20, 120)
+    profile.hex_color_box = ScreenRect(820, 10, 120, 120)
     profile.brush_size_box = ScreenRect(980, 10, 60, 24)
     profile.circle_brush_button = ScreenRect(1050, 10, 24, 24)
     profile.square_brush_button = ScreenRect(1080, 10, 24, 24)
@@ -2407,8 +2402,7 @@ def test_size_value_box_is_required_only_when_brush_application_is_enabled(
     profile = Profile.new(
         "No size box",
         canvas=ScreenRect(10, 10, 200, 100),
-        color_box=ScreenRect(220, 10, 100, 100),
-        hue_bar=ScreenRect(325, 10, 10, 100),
+        hex_color_box=ScreenRect(500, 300, 80, 24),
         clear_button=ScreenRect(350, 10, 24, 24),
         save_button=ScreenRect(380, 10, 90, 30),
         download_button=ScreenRect(480, 10, 24, 24),
@@ -2450,8 +2444,7 @@ def test_action_buttons_are_always_required(
     profile = Profile.new(
         "Missing mandatory button",
         canvas=ScreenRect(10, 10, 200, 100),
-        color_box=ScreenRect(220, 10, 100, 100),
-        hue_bar=ScreenRect(325, 10, 10, 100),
+        hex_color_box=ScreenRect(500, 300, 80, 24),
         clear_button=ScreenRect(350, 10, 24, 24),
         save_button=ScreenRect(380, 10, 90, 30),
         download_button=ScreenRect(480, 10, 24, 24),
@@ -2470,8 +2463,7 @@ def _profile_with_full_calibration(display: DisplayMetadata) -> Profile:
     profile = Profile.new(
         "GUI calibration test",
         canvas=ScreenRect(10, 10, 200, 100),
-        color_box=ScreenRect(220, 10, 100, 100),
-        hue_bar=ScreenRect(325, 10, 10, 100),
+        hex_color_box=ScreenRect(500, 300, 80, 24),
         brush_size_box=ScreenRect(220, 120, 60, 24),
         display=display,
         metadata={"ui_reference": {"path": "old.png"}},
@@ -2499,8 +2491,7 @@ def test_partial_recalibration_preserves_other_regions_on_same_display(
     window._begin_calibration("canvas", "canvas")
 
     assert window._current_profile.canvas == new_canvas
-    assert window._current_profile.color_box == profile.color_box
-    assert window._current_profile.hue_bar == profile.hue_bar
+    assert window._current_profile.hex_color_box == profile.hex_color_box
     assert "ui_reference" in window._current_profile.metadata
     # Re-framing the same sign leaves its shape alone, and the brush model is a
     # fraction of the sign, so it has to survive standing somewhere else.
@@ -2553,8 +2544,7 @@ def test_recalibration_after_display_change_invalidates_stale_regions(
     window._begin_calibration("canvas", "canvas")
 
     assert window._current_profile.canvas == new_canvas
-    assert window._current_profile.color_box is None
-    assert window._current_profile.hue_bar is None
+    assert window._current_profile.hex_color_box is None
     assert window._current_profile.brush_size_box is None
     assert "ui_reference" not in window._current_profile.metadata
 
@@ -2603,8 +2593,7 @@ def test_failed_reference_profile_save_does_not_mutate_live_metadata(
 ) -> None:
     profile = window._current_profile
     assert profile is not None
-    profile.color_box = ScreenRect(220, 10, 100, 100)
-    profile.hue_bar = ScreenRect(325, 10, 10, 100)
+    profile.hex_color_box = ScreenRect(220, 10, 100, 100)
     original_metadata = dict(profile.metadata)
     monkeypatch.setattr("app.screen.save_reference", lambda *_a, **_k: None)
     monkeypatch.setattr(
@@ -3525,8 +3514,7 @@ def test_rust_on_another_monitor_offers_and_applies_a_move(
     profile = window._current_profile
     assert profile is not None
     profile.canvas = ScreenRect(100, 100, 800, 400)
-    profile.color_box = ScreenRect(1000, 100, 200, 200)
-    profile.hue_bar = ScreenRect(1250, 100, 20, 200)
+    profile.hex_color_box = ScreenRect(1000, 100, 200, 200)
     profile.metadata["ui_reference"] = {"path": "stale.png", "rect": {"left": 0, "top": 0, "width": 1, "height": 1}}
     window._current_profile = window._profile_store.save(profile)
 
@@ -3552,8 +3540,7 @@ def test_rust_on_another_monitor_offers_and_applies_a_move(
 
     moved = window._current_profile
     assert moved.canvas == ScreenRect(2020, 100, 800, 400)
-    assert moved.color_box == ScreenRect(2920, 100, 200, 200)
-    assert moved.hue_bar == ScreenRect(3170, 100, 20, 200)
+    assert moved.hex_color_box == ScreenRect(2920, 100, 200, 200)
     assert "ui_reference" not in moved.metadata
     assert window.move_to_rust_button.isHidden()
 
@@ -3790,7 +3777,7 @@ def test_disabled_start_button_names_the_blocker(window: MainWindow) -> None:
 
     tooltip = window.start_button.toolTip()
     assert not window.start_button.isEnabled()
-    assert "color box" in tooltip and "hue bar" in tooltip
+    assert "hex color box" in tooltip and "Size value box" in tooltip
     assert "canvas" not in tooltip
 
 
@@ -3806,8 +3793,6 @@ def test_start_names_the_rectangles_automatic_sizing_still_needs(
         id="p",
         name="Sign",
         canvas=Rect(0, 0, 100, 100),
-        color_box=Rect(120, 0, 40, 40),
-        hue_bar=Rect(170, 0, 10, 40),
     )
     window._update_start_availability()
 
@@ -4335,8 +4320,7 @@ def test_save_button_stays_mandatory_and_anti_afk_reaches_the_painter(
     qtbot.waitUntil(lambda: window._plan is not None, timeout=5000)
     profile = window._current_profile
     profile.canvas = ScreenRect(10, 10, 200, 100)
-    profile.color_box = ScreenRect(300, 10, 100, 100)
-    profile.hue_bar = ScreenRect(420, 10, 12, 100)
+    profile.hex_color_box = ScreenRect(300, 10, 100, 100)
     profile.brush_size_box = ScreenRect(450, 10, 60, 24)
     profile.circle_brush_button = ScreenRect(520, 10, 24, 24)
     profile.square_brush_button = ScreenRect(550, 10, 24, 24)

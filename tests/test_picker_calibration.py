@@ -4,8 +4,6 @@ import numpy as np
 from PIL import Image
 
 from app.models import ScreenRect
-from app.painter import Painter, PaintingTarget
-from app.input_controller import MockInputController
 from app.picker_calibration import trim_to_widget
 
 
@@ -71,39 +69,3 @@ def test_a_mismatched_capture_is_refused() -> None:
     raise AssertionError("A capture of the wrong size must not be measured")
 
 
-def test_the_painter_paints_through_the_measured_rectangles() -> None:
-    # Profiles already on disk have to be corrected without recalibration, so
-    # the measurement happens at paint time rather than at calibration time.
-    box = ScreenRect(2048, 760, 314, 317)
-    bar = ScreenRect(2365, 763, 51, 312)
-    target = PaintingTarget(
-        canvas=ScreenRect(100, 100, 400, 300), color_box=box, hue_bar=bar
-    )
-    controller = MockInputController()
-    controller.emits_real_input = True
-
-    def capture(rect) -> Image.Image:
-        return _picker_capture(ScreenRect(rect.left, rect.top, rect.width, rect.height), 1)
-
-    measured = Painter(controller, screen_capture=capture)._measured_picker_target(target)
-
-    assert measured.color_box == ScreenRect(2049, 761, 312, 315)
-    assert measured.hue_bar == ScreenRect(2366, 764, 49, 310)
-    assert measured.canvas == target.canvas
-
-
-def test_a_capture_failure_leaves_the_calibration_untouched() -> None:
-    target = PaintingTarget(
-        canvas=ScreenRect(100, 100, 400, 300),
-        color_box=ScreenRect(2048, 760, 314, 317),
-        hue_bar=ScreenRect(2365, 763, 51, 312),
-    )
-    controller = MockInputController()
-    controller.emits_real_input = True
-
-    def capture(_rect) -> Image.Image:
-        raise OSError("screen capture unavailable")
-
-    measured = Painter(controller, screen_capture=capture)._measured_picker_target(target)
-
-    assert measured == target

@@ -42,8 +42,7 @@ def _complete_profile() -> Profile:
         id="wooden-sign",
         name="Large Wooden Sign",
         canvas=Rect(-1500, 250, 1048, 526),
-        color_box=Rect(1680, 610, 254, 252),
-        hue_bar=Rect(1937, 610, 40, 252),
+        hex_color_box=Rect(1700, 360, 160, 26),
         brush_size_box=Rect(1760, 392, 62, 26),
         circle_brush_button=Rect(1660, 392, 30, 30),
         square_brush_button=Rect(1725, 392, 30, 30),
@@ -73,8 +72,7 @@ def test_profile_serialization_round_trip_preserves_complete_calibration() -> No
     assert restored.is_ready
     assert restored.calibration_status == {
         "canvas": True,
-        "color_box": True,
-        "hue_bar": True,
+        "hex_color_box": True,
         "brush_size_box": True,
         "circle_brush_button": True,
         "square_brush_button": True,
@@ -90,8 +88,7 @@ def test_profile_deserializer_accepts_legacy_names_and_rect_edges() -> None:
     value = {
         "name": "Legacy",
         "canvas": {"x": -10, "y": 20, "right": 90, "bottom": 70},
-        "color_box": {"left": 100, "top": 200, "width": 300, "height": 250},
-        "hue_bar": {"left": 410, "top": 200, "width": 25, "height": 250},
+        "hex_color_box": {"left": 100, "top": 200, "width": 300, "height": 250},
         "brush_size_box": None,
         "hue_direction": "top_bottom",
         "saturation_direction": "left_low_right_high",
@@ -102,7 +99,7 @@ def test_profile_deserializer_accepts_legacy_names_and_rect_edges() -> None:
 
     assert profile.id
     assert profile.canvas == Rect(-10, 20, 100, 50)
-    assert profile.color_box == Rect(100, 200, 300, 250)
+    assert profile.hex_color_box == Rect(100, 200, 300, 250)
     assert profile.hue_direction == "bottom_to_top"
     assert profile.saturation_direction == "left_low"
     assert profile.value_direction == "top_bright"
@@ -116,14 +113,14 @@ def test_profile_store_crud_and_default_survive_reload(tmp_path) -> None:
     first = store.create("Wooden Sign", canvas=Rect(10, 20, 800, 400))
     second = store.create("Banner", make_default=True)
     renamed = store.rename(first.id, "Picture Frame")
-    renamed.color_box = Rect(1000, 400, 300, 300)
+    renamed.hex_color_box = Rect(1000, 400, 300, 300)
     store.save(renamed)
 
     reloaded = ProfileStore(path)
     assert [item.name for item in reloaded.list_profiles()] == ["Picture Frame", "Banner"]
     assert reloaded.get_default() is not None
     assert reloaded.get_default().id == second.id
-    assert reloaded.require("picture frame").color_box == Rect(1000, 400, 300, 300)
+    assert reloaded.require("picture frame").hex_color_box == Rect(1000, 400, 300, 300)
 
     assert reloaded.delete(second.id)
     assert reloaded.get_default() is not None
@@ -140,8 +137,6 @@ def test_fixed_ui_calibrations_are_shared_without_sharing_the_sign(tmp_path) -> 
     first = store.create(
         "Wooden Sign",
         canvas=Rect(10, 20, 800, 400),
-        color_box=Rect(1000, 400, 300, 300),
-        hue_bar=Rect(1310, 400, 25, 300),
         brush_size_box=Rect(900, 250, 60, 24),
         clear_button=Rect(850, 250, 30, 30),
         download_button=Rect(1400, 250, 30, 30),
@@ -153,24 +148,23 @@ def test_fixed_ui_calibrations_are_shared_without_sharing_the_sign(tmp_path) -> 
     assert second.canvas == Rect(20, 30, 600, 200)
     assert second.save_button is None
     for field in (
-        "color_box",
-        "hue_bar",
+        "hex_color_box",
         "brush_size_box",
         "clear_button",
         "download_button",
     ):
         assert getattr(second, field) == getattr(first, field)
 
-    second.hue_bar = Rect(1320, 410, 30, 310)
+    second.hex_color_box = Rect(1320, 410, 30, 310)
     store.save(second)
-    assert store.require(first.id).hue_bar == second.hue_bar
+    assert store.require(first.id).hex_color_box == second.hex_color_box
 
 
 def test_legacy_profiles_inherit_the_newest_available_shared_rectangles(tmp_path) -> None:
     path = tmp_path / "profiles.json"
-    older = Profile(id="older", name="Older", color_box=Rect(1, 2, 3, 4))
+    older = Profile(id="older", name="Older", hex_color_box=Rect(1, 2, 3, 4))
     older.updated_at = "2026-01-01T00:00:00+00:00"
-    newer = Profile(id="newer", name="Newer", hue_bar=Rect(5, 6, 7, 8))
+    newer = Profile(id="newer", name="Newer", brush_size_box=Rect(5, 6, 7, 8))
     newer.updated_at = "2026-02-01T00:00:00+00:00"
     path.write_text(
         json.dumps({"profiles": [older.to_dict(), newer.to_dict()]}),
@@ -179,8 +173,8 @@ def test_legacy_profiles_inherit_the_newest_available_shared_rectangles(tmp_path
 
     profiles = ProfileStore(path).list_profiles()
 
-    assert [profile.color_box for profile in profiles] == [Rect(1, 2, 3, 4)] * 2
-    assert [profile.hue_bar for profile in profiles] == [Rect(5, 6, 7, 8)] * 2
+    assert [profile.hex_color_box for profile in profiles] == [Rect(1, 2, 3, 4)] * 2
+    assert [profile.brush_size_box for profile in profiles] == [Rect(5, 6, 7, 8)] * 2
 
 
 def test_profile_store_rejects_duplicate_names_and_corrupt_json(tmp_path) -> None:

@@ -533,17 +533,6 @@ def _rgb(color: QColor) -> tuple[int, int, int]:
     return (color.red(), color.green(), color.blue())
 
 
-@dataclass(frozen=True)
-class _PickerGeometry:
-    """The color panel's widgets, for quantizing plans to selectable colors."""
-
-    hue_bar: Any
-    color_box: Any
-    hue_direction: str
-    saturation_direction: str
-    value_direction: str
-
-
 def _predicted_sign_colors(
     rgb: np.ndarray, mask: np.ndarray, correction: ColorCorrectionModel
 ) -> np.ndarray:
@@ -572,52 +561,6 @@ def _predicted_sign_colors(
     result = rgb.copy()
     result[mask] = predicted[inverse.reshape(-1)]
     return result
-
-
-def _snap_processed_to_picker(
-    processed: ProcessedImage, picker: "_PickerGeometry"
-) -> ProcessedImage:
-    """Replace every palette color with the one the picker can actually select.
-
-    The color picker is clicked on whole pixels of finite widgets, so not
-    every RGB is selectable: hues quantize to the bar's pixel rows and the
-    extreme reds beyond its top row do not exist on it at all.  Quantizing
-    the plan to the selectable palette makes plan, preview, and painted sign
-    agree - the murica run's flag reds were promised at hue 359.7 and painted
-    at 351.4 because nothing in the plan knew the difference.
-    """
-
-    from app.color_mapping import reachable_color
-
-    rgb = np.asarray(processed.image.convert("RGB"), dtype=np.uint8)
-    mask = np.asarray(processed.paint_mask, dtype=np.bool_)
-    painted = rgb[mask]
-    if painted.size == 0:
-        return processed
-    unique, inverse = np.unique(painted.reshape(-1, 3), axis=0, return_inverse=True)
-    snapped = np.array(
-        [
-            reachable_color(
-                tuple(int(v) for v in color),
-                picker.hue_bar,
-                picker.color_box,
-                hue_direction=picker.hue_direction,
-                saturation_direction=picker.saturation_direction,
-                value_direction=picker.value_direction,
-            )
-            for color in unique
-        ],
-        dtype=np.uint8,
-    )
-    if np.array_equal(snapped, unique):
-        return processed
-    result = rgb.copy()
-    result[mask] = snapped[inverse.reshape(-1)]
-    return ProcessedImage(
-        Image.fromarray(result, mode="RGB"),
-        processed.paint_mask,
-        processed.requested_colors,
-    )
 
 
 def _compose_checker_backdrop(
@@ -766,7 +709,6 @@ class _ImageWorker(QRunnable):
         color_correction: ColorCorrectionModel | None = None,
         paint_mode: str = PaintMode.EXACT.value,
         capabilities: BrushCapabilities | None = None,
-        picker: "_PickerGeometry | None" = None,
     ) -> None:
         super().__init__()
         self.serial = serial
@@ -777,7 +719,6 @@ class _ImageWorker(QRunnable):
         self.color_correction = color_correction
         self.paint_mode = paint_mode
         self.capabilities = capabilities
-        self.picker = picker
         self.signals = _WorkerSignals()
 
     @Slot()
@@ -787,11 +728,6 @@ class _ImageWorker(QRunnable):
             base_processed = process_image(self.image, self.options)
             self.signals.stage.emit(self.serial, "Applying text and palette settings…")
             processed = _apply_text_overlays(base_processed, self.text_overlays)
-            if self.picker is not None:
-                # Quantize the palette to colors the picker can select, so
-                # the plan asks for - and the preview promises - only colors
-                # the sign can actually receive.
-                processed = _snap_processed_to_picker(processed, self.picker)
             self.signals.stage.emit(self.serial, "Rendering the Rust preview…")
             # The pixels are ready before the potentially much longer work of
             # grouping them into strokes. Let the GUI show this honest draft
@@ -1815,23 +1751,12 @@ class MainWindow(QMainWindow):
             "spend its rounds repainting them.  The touch-up pass at the end\n"
             "is what puts right whatever did go wrong."
         )
-        self.verify_picks_check = QCheckBox("Read each color back before painting it")
-        self.verify_picks_check.setChecked(True)
-        self.verify_picks_check.setToolTip(
-            "After the two picker clicks that select a color, the block beside\n"
-            "the hue bar that shows the selected color is captured and compared\n"
-            "with the color asked for; the clicks are repeated, held longer,\n"
-            "until it agrees.  A click the game swallows otherwise paints the\n"
-            "whole color group in the previous group's color - 43 of 240 groups\n"
-            "on one 1024x512 sign.  Costs a few hundredths of a second a color."
-        )
         self.confirm_rounds_spin = self._int_spin(1, 8, 4, "")
         self.confirm_rounds_spin.setToolTip(
             "How many times one color may be captured and its misses\n"
             "repainted before the job moves on.  Each round costs under a\n"
             "second plus the repaint; what is left goes to the touch-up pass."
         )
-        touch_up_form.addRow("", self.verify_picks_check)
         touch_up_form.addRow("", self.confirm_strokes_check)
         touch_up_form.addRow("Rounds per color", self.confirm_rounds_spin)
         self.confirm_strokes_check.toggled.connect(self.confirm_rounds_spin.setEnabled)
@@ -2949,7 +2874,7 @@ class MainWindow(QMainWindow):
         self.setup_summary_icon = _glyph_label("target", 18)
         setup_summary_text = QVBoxLayout()
         setup_summary_text.setSpacing(1)
-        self.setup_state_label = QLabel("7 required areas remaining")
+        self.setup_state_label = QLabel("6 required areas remaining")
         self.setup_state_label.setObjectName("readinessTitle")
         self.setup_hint_label = QLabel(
             "Set each area once. RustPainter remembers it for this sign profile."
@@ -4086,8 +4011,7 @@ class MainWindow(QMainWindow):
             ("canvas_tl", "Canvas top-left"),
             ("canvas_center", "Canvas center"),
             ("canvas_br", "Canvas bottom-right"),
-            ("test_hue", "Select test hue"),
-            ("test_sv", "Select test S/V"),
+            ("test_hex", "Focus hex color field"),
             ("test_dot", "Paint one dot"),
             ("test_stroke", "Paint short stroke"),
         )
@@ -4096,7 +4020,7 @@ class MainWindow(QMainWindow):
             self.debug_buttons[key] = button
             debug_layout.addWidget(button, index // 2, index % 2)
         self.capture_reference_button = QPushButton("Capture UI reference")
-        debug_layout.addWidget(self.capture_reference_button, 4, 0, 1, 2)
+        debug_layout.addWidget(self.capture_reference_button, 3, 0, 1, 2)
         debug_note = QLabel(
             "Use these to verify a profile with single clicks and short strokes "
             "before starting a long paint."
@@ -6202,17 +6126,6 @@ class MainWindow(QMainWindow):
             and self._image_path == self._color_chart_path
         )
 
-    def _picker_geometry(self) -> _PickerGeometry | None:
-        """The active profile's color panel widgets, for palette snapping.
-
-        Skipped while painting the calibration chart: the chart measures the
-        raw picker response, so its colors must not be pre-snapped.
-        """
-
-        # Hex entry reaches every RGB color exactly; there is no finite
-        # gradient raster to quantize the palette against.
-        return None
-
     def _color_correction_model(self) -> ColorCorrectionModel | None:
         """The active profile's measured sign response, when it is usable."""
 
@@ -6267,7 +6180,6 @@ class MainWindow(QMainWindow):
             self._color_correction_model(),
             self._current_paint_mode(),
             self._brush_capabilities(),
-            self._picker_geometry(),
         )
         worker.signals.preview_ready.connect(self._on_processing_preview_ready)
         worker.signals.stage.connect(self._on_processing_stage)
@@ -6848,7 +6760,6 @@ class MainWindow(QMainWindow):
             self.apply_brush_check,
             self.reuse_calibration_check,
             self.verify_passes_spin,
-            self.verify_picks_check,
             self.confirm_strokes_check,
             self.confirm_rounds_spin,
             self.timelapse_check,
@@ -7148,7 +7059,6 @@ class MainWindow(QMainWindow):
             )
             self.confirm_rounds_spin.setValue(int(painting.get("confirm_max_rounds", 4)))
             self.confirm_rounds_spin.setEnabled(self.confirm_strokes_check.isChecked())
-            self.verify_picks_check.setChecked(bool(painting.get("verify_color_picks", True)))
             timelapse = settings.get("timelapse", {})
             self.timelapse_check.setChecked(bool(timelapse.get("enabled", False)))
             self.timelapse_interval_spin.setValue(
@@ -7313,7 +7223,6 @@ class MainWindow(QMainWindow):
             "verify_passes": int(self.verify_passes_spin.value()),
             "confirm_strokes": self.confirm_strokes_check.isChecked(),
             "confirm_max_rounds": int(self.confirm_rounds_spin.value()),
-            "verify_color_picks": self.verify_picks_check.isChecked(),
         }
         current["timelapse"] = {
             **current.get("timelapse", {}),
@@ -8225,7 +8134,11 @@ class MainWindow(QMainWindow):
 
         candidate = Profile.from_dict(profile.to_dict())
         setattr(candidate, field, rectangle)
-        if field == "canvas":
+        # A UI reference is a screenshot of the calibrated layout, so every
+        # direct resize invalidates it.  Colour correction also depends on
+        # both the canvas and the hexadecimal colour field.
+        candidate.metadata.pop("ui_reference", None)
+        if field in {"canvas", "hex_color_box"}:
             candidate.metadata.pop("color_correction", None)
         if field == "canvas" and self._canvas_shape_changed(rectangle):
             candidate.metadata.pop("brush_size_model", None)
@@ -9200,7 +9113,6 @@ class MainWindow(QMainWindow):
             self.press_hold_check,
             self.dab_size_check,
             self.verify_passes_spin,
-            self.verify_picks_check,
             self.confirm_strokes_check,
             self.confirm_rounds_spin,
             self.focus_guard_check,
@@ -9254,7 +9166,6 @@ class MainWindow(QMainWindow):
             self.apply_brush_check,
             self.reuse_calibration_check,
             self.verify_passes_spin,
-            self.verify_picks_check,
             self.confirm_strokes_check,
             self.confirm_rounds_spin,
             self.timelapse_check,
@@ -10354,7 +10265,6 @@ class MainWindow(QMainWindow):
         if painter is not None:
             try:
                 report.record_confirmation(painter.confirmation_summary)
-                report.record_color_picks(painter.color_pick_summary)
             except Exception:
                 LOGGER.exception("Could not record the color checks in the run report")
             # The sign's texture as the game holds it, when the job read one:
@@ -10967,8 +10877,7 @@ class MainWindow(QMainWindow):
             "canvas_tl": ("canvas",),
             "canvas_center": ("canvas",),
             "canvas_br": ("canvas",),
-            "test_hue": ("hue_bar",),
-            "test_sv": ("color_box",),
+            "test_hex": ("hex_color_box",),
             "test_dot": ("canvas",),
             "test_stroke": ("canvas",),
         }.get(action, ())
@@ -11018,7 +10927,6 @@ class MainWindow(QMainWindow):
             self._set_idle_ui("Debug action cancelled")
             return
         try:
-            from app.color_mapping import map_hue_to_screen, map_sv_to_screen
             from app.input_controller import (
                 DryRunInputController,
                 create_system_input_controller,
@@ -11038,8 +10946,7 @@ class MainWindow(QMainWindow):
                     "Foreground protection needs an expected window title or process name."
                 )
             canvas = self._profile_rect("canvas")
-            color_box = self._profile_rect("color_box")
-            hue_bar = self._profile_rect("hue_bar")
+            hex_color_box = self._profile_rect("hex_color_box")
             description = action
             operation = "move"
             start: tuple[float, float]
@@ -11053,22 +10960,10 @@ class MainWindow(QMainWindow):
             elif action == "canvas_br" and canvas:
                 start = (canvas.right - 1, canvas.bottom - 1)
                 description = f"move to canvas bottom-right {start}"
-            elif action == "test_hue" and hue_bar:
-                start = map_hue_to_screen(
-                    180.0, hue_bar, "bottom_to_top"
-                )
+            elif action == "test_hex" and hex_color_box:
+                start = tuple(round(value) for value in hex_color_box.center)
                 operation = "click"
-                description = f"click 180° hue at ({start[0]:.1f}, {start[1]:.1f})"
-            elif action == "test_sv" and color_box:
-                start = map_sv_to_screen(
-                    0.5,
-                    0.75,
-                    color_box,
-                    "left_low",
-                    "top_bright",
-                )
-                operation = "click"
-                description = f"click S=0.50 V=0.75 at ({start[0]:.1f}, {start[1]:.1f})"
+                description = f"click the hex color field at {start}"
             elif action == "test_dot" and canvas:
                 start = canvas.center
                 operation = "click"

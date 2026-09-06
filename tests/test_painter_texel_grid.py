@@ -20,8 +20,7 @@ def _profile() -> CalibrationProfile:
     return CalibrationProfile.new(
         "Texel sign",
         canvas=ScreenRect(100, 100, 640, 320),
-        color_box=ScreenRect(600, 500, 100, 100),
-        hue_bar=ScreenRect(720, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
         brush_size_box=ScreenRect(800, 100, 60, 24),
         clear_button=ScreenRect(880, 100, 24, 24),
         circle_brush_button=ScreenRect(920, 100, 20, 20),
@@ -295,7 +294,7 @@ class ReplayingTexelSign(SimulatedSign):
                     self.texture = self.base.copy()
                     self.painted = {}
                     anchor = None
-                elif self.profile.hue_bar.contains(*position):
+                elif self.profile.hex_color_box.contains(*position):
                     if not self.faithful_colors:
                         color_index += 1
                         color = self.PALETTE[color_index % len(self.PALETTE)]
@@ -506,8 +505,7 @@ def _wide_profile() -> CalibrationProfile:
     return CalibrationProfile.new(
         "Non-canonical sign",
         canvas=ScreenRect(100, 100, 900, 450),
-        color_box=ScreenRect(1100, 500, 100, 100),
-        hue_bar=ScreenRect(1220, 500, 12, 100),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
         brush_size_box=ScreenRect(1300, 100, 60, 24),
         clear_button=ScreenRect(1380, 100, 24, 24),
         circle_brush_button=ScreenRect(1420, 100, 20, 20),
@@ -623,7 +621,12 @@ def test_with_sizing_off_a_job_paints_on_the_grid_the_profile_stores() -> None:
     # Adopted, not measured: the Size field and clear control were never touched.
     assert painter.measured_texel_grid is not None
     assert painter.measured_texel_grid.to_dict() == stored
-    assert not any(event.kind == "key_down" for event in controller.events)
+    # Only the hex digits of the colors; nothing was committed into the Size
+    # field, which is cleared and ended with Enter.
+    assert not any(
+        event.kind == "key_down" and event.value in {"BACKSPACE", "DELETE", "ENTER"}
+        for event in controller.events
+    )
     positions = []
     position = (0, 0)
     for event in controller.events:
@@ -1600,3 +1603,63 @@ def test_with_an_export_the_job_sweeps_the_cursor_map_and_paints_every_texel_exa
     for index, color in enumerate(palette):
         cells = indices == index
         assert (final.rgb[cells] == np.asarray(color, dtype=np.float32)).all()
+
+
+def test_a_probe_that_miscounts_is_held_to_the_profiles_sign_size(monkeypatch) -> None:
+    """The live XXL failure: no usable export sweep, and a staircase ladder
+    that locks a wrong pitch and counts 1024 texels as 978.  The profile
+    names the sign, so its texture size is known; the grid is re-placed on
+    it from the edge stamps and the dabs land on their texels."""
+
+    from dataclasses import replace
+
+    from app import texel_grid
+
+    real = texel_grid.refine_pitch
+
+    def skewed(base, rungs, coarse):
+        ladder = real(base, rungs, coarse)
+        return replace(ladder, pitch=ladder.pitch * 1.06)
+
+    monkeypatch.setattr(texel_grid, "refine_pitch", skewed)
+    controller = MockInputController()
+    controller.emits_real_input = True  # type: ignore[misc]
+    profile = _profile()  # no download button: the sweep cannot run
+    profile.metadata["sign_texture_size"] = [128, 64]
+    sign = ReplayingTexelSign(
+        controller,
+        profile,
+        faithful_colors=True,
+        columns=128,
+        rows=64,
+        origin=(99.4, 100.8),
+        pitch=(5.02, 5.01),
+        cursor_shift=(1.3, -0.7),
+    )
+    painter = _impatient(Painter(controller, screen_capture=sign.capture))
+    _record_color_picks(painter, controller)
+    plan = _dab_plan()
+    assert painter.start(plan, profile, _settings(measure_dab_size=False))
+    assert painter.wait(60.0)
+    assert painter.state is PainterState.COMPLETED, painter.state_reason
+    grid = painter.measured_texel_grid
+    assert grid is not None and (grid.columns, grid.rows) == (128, 64)
+    assert abs(grid.pitch_x - 5.02) < 0.02 and abs(grid.pitch_y - 5.01) < 0.02
+    sign.capture(profile.canvas)
+    expected = {(x, y) for y in (12, 30, 50) for x in (20, 25, 30, 61, 100)} | {
+        (x, 40) for x in range(4, 61)
+    }
+    assert set(sign.painted) == expected
+
+
+def test_the_target_reads_the_profiles_sign_texture_size() -> None:
+    from app.painter import PaintingTarget
+
+    profile = _profile()
+    assert PaintingTarget.from_profile(profile).texture_size is None
+    profile.metadata["sign_texture_size"] = [1024, 512]
+    assert PaintingTarget.from_profile(profile).texture_size == (1024, 512)
+    profile.metadata["sign_texture_size"] = ["wide", 512]
+    assert PaintingTarget.from_profile(profile).texture_size is None
+    profile.metadata["sign_texture_size"] = [1, 512]
+    assert PaintingTarget.from_profile(profile).texture_size is None

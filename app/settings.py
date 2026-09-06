@@ -169,11 +169,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         # presses, and the check misread painted cells as missing.
         "confirm_strokes": False,
         "confirm_max_rounds": 4,
-        # Read the selected color back off the panel after every pick and
-        # click again when it did not take.  A swallowed picker click paints
-        # a whole color group in the previous group's color - 43 of 240
-        # groups on one 1024x512 sign - and this is what stops it.
-        "verify_color_picks": True,
     },
     "game": {
         # Opt-in for existing installs because every saved rectangle must have
@@ -542,8 +537,6 @@ def _validate(settings: Mapping[str, Any]) -> None:
         or not 1 <= confirm_rounds <= 8
     ):
         raise SettingsError("painting.confirm_max_rounds must be an integer from 1 to 8")
-    if not isinstance(painting.get("verify_color_picks", True), bool):
-        raise SettingsError("painting.verify_color_picks must be true or false")
 
     assert isinstance(game, Mapping)
     if not isinstance(game.get("manage_ui_scale"), bool):

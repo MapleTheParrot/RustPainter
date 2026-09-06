@@ -208,16 +208,6 @@ class RunReport:
 
         self._record_summary("confirmation", summary, "the color checks")
 
-    def record_color_picks(self, summary: Any) -> None:
-        """Record what reading each color pick back off the panel found.
-
-        How many picks had to be clicked again, and how many never took:
-        a group painted in the previous group's color is a swallowed picker
-        click, and this says whether any were caught.
-        """
-
-        self._record_summary("colorPicks", summary, "the color picks")
-
     def _record_summary(self, key: str, summary: Any, what: str) -> None:
         try:
             if summary is None:

@@ -28,8 +28,6 @@ from .brush_calibration import (
     measure_stroke_band,
 )
 from .color_calibration import ColorCorrectionModel
-from .color_mapping import picker_click_plan, rgb_to_hsv
-from .color_swatch import LOCATOR_COLOR, SwatchReading, locate_swatch, read_swatch
 from .coordinates import RectangleLike, clamp_to_rect, logical_stroke_to_screen, normalized_point
 from .cursor_map import (
     ANCHOR_LANES,
@@ -87,7 +85,6 @@ from .paint_timing import (
     remaining_seconds,
     stroke_pace,
 )
-from .picker_calibration import trim_to_widget
 from .texel_grid import (
     AIM_AUDIT_MAX_PITCH,
     GridProbePlan,
@@ -226,13 +223,6 @@ class PainterState(str, Enum):
     ABORTED = "aborted"
     COMPLETED = "completed"
     ERROR = "error"
-
-
-@dataclass(frozen=True, slots=True)
-class PickerDirections:
-    hue: str = "bottom_to_top"
-    saturation: str = "left_low"
-    value: str = "top_bright"
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,9 +410,6 @@ class PainterSettings:
     # game's dropped dabs in minutes instead of at the end.  Zero disables;
     # needs the download button calibrated.
     interim_audit_seconds: float = 600.0
-    # Read the selected color back off the panel after every pick, and
-    # pick again when the clicks did not take.
-    verify_color_picks: bool = True
     brush_direction: str = "low_to_high"
     brush_shape: str = "auto"
     manage_ui_scale: bool = False
@@ -474,7 +461,6 @@ class PainterSettings:
         "verify_passes",
         "confirm_strokes",
         "confirm_max_rounds",
-        "verify_color_picks",
         "require_foreground",
         "expected_window_title_contains",
         "expected_process_name",
@@ -607,7 +593,6 @@ class PainterSettings:
             confirm_strokes=bool(pick(painting, "confirm_strokes", False)),
             confirm_max_rounds=int(pick(painting, "confirm_max_rounds", 4)),
             interim_audit_seconds=float(pick(painting, "interim_audit_seconds", 600.0)),
-            verify_color_picks=bool(pick(painting, "verify_color_picks", True)),
             brush_direction=str(pick(painting, "brush_direction", "low_to_high")),
             brush_shape=str(pick(painting, "brush_shape", "auto")),
             manage_ui_scale=bool(pick(game, "manage_ui_scale", False)),
@@ -712,30 +697,6 @@ class ConfirmationSummary:
             "repaintStrokes": self.repainted_strokes,
             "cellsUnrepaired": self.unrepaired,
             "repaintRounds": self.rounds,
-            "skippedReason": self.skipped_reason,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class ColorPickSummary:
-    """What reading each color pick back off the panel found, for the run report.
-
-    ``picks`` is how many colors were read back, ``retried`` how many took
-    a second (or later) round of clicks, ``failed`` how many never read
-    right and paused the job.  ``skipped_reason`` says why the panel was
-    not read at all, or from which pick it stopped being.
-    """
-
-    picks: int = 0
-    retried: int = 0
-    failed: int = 0
-    skipped_reason: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "colorsRead": self.picks,
-            "picksRetried": self.retried,
-            "picksFailed": self.failed,
             "skippedReason": self.skipped_reason,
         }
 
@@ -959,10 +920,6 @@ class Painter:
         self._ui_missing_checks = 0
         self._session_ui_scale_applied = False
         self._ui_scale_restore_error: str | None = None
-        # Where the panel shows the selected color, found beside the hue bar
-        # as the job starts; None while picks are not read back.
-        self._swatch: ScreenRect | None = None
-        self._color_pick_summary = ColorPickSummary()
         self._confirmation_summary = ConfirmationSummary()
         self._confirmation_seconds = 0.0
         self._check_capture_clock = 0.0
@@ -1207,13 +1164,6 @@ class Painter:
             return self._confirmation_summary
 
     @property
-    def color_pick_summary(self) -> ColorPickSummary:
-        """What reading each color pick back found, so far or in all."""
-
-        with self._condition:
-            return self._color_pick_summary
-
-    @property
     def measured_dab_sweep(self) -> bool:
         """Whether lone dabs sweep across their texel on this sign."""
 
@@ -1316,7 +1266,7 @@ class Painter:
             self._mouse_down(epoch)
             try:
                 self._interruptible_sleep(
-                    self._PICKER_CLICK_HOLD_SECONDS, epoch=epoch, check_focus=True
+                    self._FIELD_CLICK_HOLD_SECONDS, epoch=epoch, check_focus=True
                 )
             finally:
                 self.input.mouse_up(MouseButton.LEFT)
@@ -1432,8 +1382,6 @@ class Painter:
             self._ui_guard_suspended = False
             self._last_ui_check = 0.0
             self._ui_missing_checks = 0
-            self._swatch = None
-            self._color_pick_summary = ColorPickSummary()
             self._confirmation_summary = ConfirmationSummary()
             self._confirmation_seconds = 0.0
             self._check_capture_clock = 0.0
@@ -2361,7 +2309,7 @@ class Painter:
         self._safe_click(
             normalized_point(box, 0.5, 0.5),
             epoch,
-            hold_floor=self._PICKER_CLICK_HOLD_SECONDS,
+            hold_floor=self._FIELD_CLICK_HOLD_SECONDS,
         )
         self._interruptible_sleep(settle, epoch=epoch, check_focus=True)
         # The field holds at most six characters, and clearing from both sides
@@ -2873,7 +2821,7 @@ class Painter:
         self._safe_click(
             normalized_point(button, 0.5, 0.5),
             epoch,
-            hold_floor=self._PICKER_CLICK_HOLD_SECONDS,
+            hold_floor=self._FIELD_CLICK_HOLD_SECONDS,
         )
         self._interruptible_sleep(
             max(
@@ -4481,19 +4429,6 @@ class Painter:
         self._checkpoint(epoch=epoch, check_focus=True)
         return self._screen_capture(canvas)
 
-    def _measured_picker_target(self, target: PaintingTarget) -> PaintingTarget:
-        """Return the target unchanged; colors now use the text field.
-
-        A rectangle dragged one pixel wide sends saturation 0 and hue 0 degrees
-        onto the panel behind the widget, where the click does nothing at all
-        and the color stays whatever the previous group selected.  Measuring
-        here rather than at calibration time means profiles already on disk are
-        corrected too, and a picker that moved slightly is re-measured on every
-        run.  Any failure leaves the calibration exactly as the user drew it.
-        """
-
-        return target
-
     def _stroke_timing(self, settings: PainterSettings) -> StrokeTiming:
         probes = bool(settings.measure_press_hold)
         return StrokeTiming.from_settings(
@@ -5446,7 +5381,7 @@ class Painter:
             self._mouse_down(epoch)
             try:
                 self._interruptible_sleep(
-                    self._PICKER_CLICK_HOLD_SECONDS, epoch=epoch, check_focus=True
+                    self._FIELD_CLICK_HOLD_SECONDS, epoch=epoch, check_focus=True
                 )
             finally:
                 self.input.mouse_up(MouseButton.LEFT)
@@ -6442,478 +6377,6 @@ class Painter:
         self._measured_detail_size = float(larger[0])
         return current, float(larger[0])
 
-    _PICK_ATTEMPTS = 3
-    _PICK_ATTEMPTS_AFTER_RELOCATE = 2
-    # At a small Rust UI scale a click can occasionally arrive while the
-    # picker is still redrawing.  The normal rounds below are intentionally
-    # quick, but do not make a user resume a job just to repeat the exact
-    # same safe operation.  These are full, delayed retries before the
-    # fail-safe pause; no paint stroke can happen until the swatch agrees.
-    _PICK_RECOVERY_ROUNDS = 2
-    _PICK_RECOVERY_DELAY_SECONDS = 0.75
-    # When the panel does not yet show the color, it is read once more after
-    # this long: the frame carrying the click may not have been presented.
-    _SWATCH_RECHECK_SECONDS = 0.15
-
-    def _select_color(
-        self,
-        color: RGBColor,
-        target: PaintingTarget,
-        settings: PainterSettings,
-        epoch: int,
-        *,
-        apply_correction: bool = True,
-    ) -> None:
-        """Pick ``color`` on the panel, and make sure the panel agrees.
-
-        Two clicks select a color, one on the hue bar and one on the
-        saturation / value box, and a click the game swallows leaves the
-        previous color selected - the whole group then goes down in it.  So
-        when the panel's selected-color block was found at the start of the
-        job, it is read after the clicks and they are repeated, held
-        longer, until it shows the color.  A color the panel will not show
-        after repeated rounds pauses the job for the user to look.
-        """
-
-        picker_color = (
-            target.color_correction.correct(color)
-            if apply_correction and target.color_correction is not None
-            else color
-        )
-        if self._swatch is None:
-            # No read-back to catch a swallowed edge click, so stay a couple
-            # of pixels inside the widgets rather than on their exact edge.
-            hue_point, sv_point, _expected = self._picker_plan(
-                picker_color, target, self._PICKER_BLIND_MARGIN_PIXELS
-            )
-            self._click_picker(hue_point, sv_point, settings, epoch)
-            return
-        reading = self._pick_until_shown(
-            picker_color, target, settings, epoch, self._PICK_ATTEMPTS
-        )
-        if reading is None or self._swatch is None:
-            return
-        # The block may have moved, or be covered: look for it again, then
-        # give the color a couple more rounds.
-        LOGGER.warning(
-            "The panel still shows %s after selecting #%02X%02X%02X; looking "
-            "for its color block again",
-            reading.hex,
-            *picker_color,
-        )
-        if not self._find_swatch(target, settings, epoch):
-            self._stop_reading_picks(
-                "the color block was lost at color %d" % (self._color_pick_summary.picks + 1)
-            )
-            hue_point, sv_point, _expected = self._picker_plan(
-                picker_color, target, self._PICKER_BLIND_MARGIN_PIXELS
-            )
-            self._click_picker(hue_point, sv_point, settings, epoch)
-            return
-        reading = self._pick_until_shown(
-            picker_color,
-            target,
-            settings,
-            epoch,
-            self._PICK_ATTEMPTS_AFTER_RELOCATE,
-            first_attempt=self._PICK_ATTEMPTS + 1,
-        )
-        if reading is None or self._swatch is None:
-            return
-        reading = self._rescue_nearby_picker_hue(
-            picker_color, target, settings, epoch
-        )
-        if reading is None or self._swatch is None:
-            return
-        reading = self._correct_picker_geometry_from_swatch(
-            picker_color, target, settings, epoch, reading
-        )
-        if reading is None or self._swatch is None:
-            return
-        reading = self._recover_delayed_color_pick(
-            picker_color, target, settings, epoch, reading
-        )
-        if reading is None or self._swatch is None:
-            return
-        with self._condition:
-            self._color_pick_summary = replace(
-                self._color_pick_summary, failed=self._color_pick_summary.failed + 1
-            )
-        LOGGER.warning(
-            "The color picker did not take #%02X%02X%02X after %d rounds of "
-            "clicks (the panel shows %s); pausing",
-            *picker_color,
-            self._PICK_ATTEMPTS + self._PICK_ATTEMPTS_AFTER_RELOCATE,
-            reading.hex,
-        )
-        self.pause(
-            "the color picker did not take #%02X%02X%02X (the panel shows %s) - "
-            "check the sign's color panel and resume" % (*picker_color, reading.hex)
-        )
-        # Waits out the pause; resuming starts a new epoch, and the caller
-        # picks the color again under it.
-        self._checkpoint(epoch=epoch, check_focus=True)
-
-    def _correct_picker_geometry_from_swatch(
-        self,
-        picker_color: RGBColor,
-        target: PaintingTarget,
-        settings: PainterSettings,
-        epoch: int,
-        reading: SwatchReading,
-    ) -> SwatchReading | None:
-        """Correct small picker-rectangle offsets from its displayed colour.
-
-        At 0.5 UI scale, a calibrated widget can be a few physical pixels
-        away from Rust's live raster.  The displayed swatch gives the actual
-        hue, saturation, and value, so it is enough to move each click by the
-        corresponding pixel error instead of asking the player to type an
-        exact colour into Rust's unreliable text field.
-        """
-
-        hue_point, sv_point, _expected = self._picker_plan(picker_color, target, 0.0)
-        wanted = rgb_to_hsv(picker_color)
-        shown = rgb_to_hsv(reading.color)
-        hue_delta = (wanted.hue - shown.hue + 180.0) % 360.0 - 180.0
-        hue_sign = -1.0 if target.picker_directions.hue == "bottom_to_top" else 1.0
-        saturation_sign = (
-            -1.0 if target.picker_directions.saturation == "left_high" else 1.0
-        )
-        value_sign = -1.0 if target.picker_directions.value == "top_bright" else 1.0
-        corrected_hue = clamp_to_rect(
-            hue_point[0],
-            hue_point[1] + hue_sign * hue_delta * (target.hue_bar.height - 1) / 360.0,
-            target.hue_bar,
-        )
-        corrected_sv = clamp_to_rect(
-            sv_point[0]
-            + saturation_sign
-            * (wanted.saturation - shown.saturation)
-            * (target.color_box.width - 1),
-            sv_point[1]
-            + value_sign * (wanted.value - shown.value) * (target.color_box.height - 1),
-            target.color_box,
-        )
-        corrected_hue = int(round(corrected_hue[0])), int(round(corrected_hue[1]))
-        corrected_sv = int(round(corrected_sv[0])), int(round(corrected_sv[1]))
-        if corrected_hue == hue_point and corrected_sv == sv_point:
-            return reading
-        LOGGER.warning(
-            "The picker raster appears offset; correcting its hue and S/V clicks "
-            "from %s toward #%02X%02X%02X",
-            reading.hex,
-            *picker_color,
-        )
-        self._click_picker(corrected_hue, corrected_sv, settings, epoch, retry=True)
-        if self._swatch is None:
-            return None
-        corrected_reading = self._read_selected_color(picker_color, epoch)
-        if corrected_reading is None:
-            return None
-        if corrected_reading.matches(picker_color):
-            with self._condition:
-                summary = self._color_pick_summary
-                self._color_pick_summary = replace(
-                    summary, picks=summary.picks + 1, retried=summary.retried + 1
-                )
-            LOGGER.info("Color #%02X%02X%02X took after picker-raster correction", *picker_color)
-            return None
-        return corrected_reading
-
-    def _recover_delayed_color_pick(
-        self,
-        picker_color: RGBColor,
-        target: PaintingTarget,
-        settings: PainterSettings,
-        epoch: int,
-        reading: SwatchReading,
-    ) -> SwatchReading | None:
-        """Retry a verified pick after Rust has had a full redraw interval.
-
-        This covers the intermittent small-scale case where every immediate
-        click is processed against an old picker frame.  Keep the existing
-        swatch rather than locating it again: a failed locator pick would
-        itself be another transient UI failure and must not disable the
-        safety check.
-        """
-
-        for round_number in range(1, self._PICK_RECOVERY_ROUNDS + 1):
-            LOGGER.warning(
-                "The panel still shows %s after selecting #%02X%02X%02X; "
-                "waiting for the picker and retrying (%d of %d)",
-                reading.hex,
-                *picker_color,
-                round_number,
-                self._PICK_RECOVERY_ROUNDS,
-            )
-            self._interruptible_sleep(
-                self._PICK_RECOVERY_DELAY_SECONDS, epoch=epoch, check_focus=True
-            )
-            reading = self._pick_until_shown(
-                picker_color, target, settings, epoch, self._PICK_ATTEMPTS
-            )
-            if reading is None or self._swatch is None:
-                return None
-            reading = self._rescue_nearby_picker_hue(
-                picker_color, target, settings, epoch
-            )
-            if reading is None or self._swatch is None:
-                return None
-        return reading
-
-    def _picker_plan(
-        self, picker_color: RGBColor, target: PaintingTarget, margin_pixels: float
-    ) -> tuple[tuple[int, int], tuple[int, int], RGBColor]:
-        """Click points and the color they select, at one edge margin."""
-
-        directions = target.picker_directions
-        return picker_click_plan(
-            picker_color,
-            target.hue_bar,
-            target.color_box,
-            hue_direction=directions.hue,
-            saturation_direction=directions.saturation,
-            value_direction=directions.value,
-            margin_pixels=margin_pixels,
-        )
-
-    def _pick_margin_for_attempt(self, attempt: int) -> float:
-        """The edge margin an attempt clicks with.
-
-        The first attempts click the exact computed point - measured live,
-        the widgets take clicks at their very edges almost everywhere, and
-        the exact point is what colors at the gamut's rim (pure reds, pure
-        white) need.  Later attempts assume the click died in a dead edge
-        pixel (the hue bar's bottom two, live) and pull inward, trading a
-        shade of accuracy for a click that lands.
-        """
-
-        schedule = self._PICK_MARGIN_SCHEDULE_PIXELS
-        return schedule[min(attempt - 1, len(schedule) - 1)]
-
-    def _pick_until_shown(
-        self,
-        picker_color: RGBColor,
-        target: PaintingTarget,
-        settings: PainterSettings,
-        epoch: int,
-        attempts: int,
-        *,
-        first_attempt: int = 1,
-    ) -> SwatchReading | None:
-        """Click the picker until the panel shows the selected color.
-
-        Each attempt recomputes its click points at that attempt's edge
-        margin - the exact point first, then progressively inside the
-        widgets - and verifies the panel against the color THOSE points
-        select.  Returns None once the panel agrees (or once it stopped
-        being read), else the last reading.
-        """
-
-        reading: SwatchReading | None = None
-        for attempt in range(first_attempt, first_attempt + attempts):
-            retry = attempt > 1
-            hue_point, sv_point, expected = self._picker_plan(
-                picker_color, target, self._pick_margin_for_attempt(attempt)
-            )
-            self._click_picker(hue_point, sv_point, settings, epoch, retry=retry)
-            if self._swatch is None:
-                return None
-            reading = self._read_selected_color(expected, epoch)
-            if reading is None:
-                return None
-            if reading.matches(expected):
-                with self._condition:
-                    summary = self._color_pick_summary
-                    self._color_pick_summary = replace(
-                        summary,
-                        picks=summary.picks + 1,
-                        retried=summary.retried + (1 if retry else 0),
-                    )
-                if retry:
-                    LOGGER.info(
-                        "Color #%02X%02X%02X took on round %d of clicks", *expected, attempt
-                    )
-                return None
-            LOGGER.warning(
-                "The panel shows %s after selecting #%02X%02X%02X (round %d); clicking again",
-                reading.hex,
-                *expected,
-                attempt,
-            )
-        return reading
-
-    @classmethod
-    def _nearby_hue_points(
-        cls, hue_point: tuple[int, int], target: PaintingTarget
-    ) -> tuple[tuple[int, int], ...]:
-        """Whole-pixel hue neighbours, ordered closest-first and in-bounds.
-
-        Rust's picker can be one or two physical pixels away from the
-        calibrated gradient after a UI-scale change.  Changing a fractional
-        inset does not help in that situation: it rounds straight back to the
-        same pixel.  Keep this deliberately narrow; the swatch read-back is
-        still the authority and no stroke is painted while searching.
-        """
-
-        points: list[tuple[int, int]] = []
-        for offset in cls._PICKER_HUE_RESCUE_OFFSETS:
-            point = (hue_point[0], hue_point[1] + offset)
-            if target.hue_bar.contains(*point) and point not in points:
-                points.append(point)
-        return tuple(points)
-
-    def _rescue_nearby_picker_hue(
-        self,
-        picker_color: RGBColor,
-        target: PaintingTarget,
-        settings: PainterSettings,
-        epoch: int,
-    ) -> SwatchReading | None:
-        """Search adjacent hue pixels when normal verified picks disagree.
-
-        This is a last, safe recovery for picker geometry that is slightly
-        stale or rounded differently by Rust.  It deliberately does not
-        accept a merely-near colour: the selected swatch must match the
-        intended picker command before the caller may paint with it.
-        """
-
-        hue_point, sv_point, _expected = self._picker_plan(picker_color, target, 0.0)
-        reading: SwatchReading | None = None
-        for hue_candidate in self._nearby_hue_points(hue_point, target):
-            self._click_picker(hue_candidate, sv_point, settings, epoch, retry=True)
-            if self._swatch is None:
-                return None
-            reading = self._read_selected_color(picker_color, epoch)
-            if reading is None:
-                return None
-            if reading.matches(picker_color):
-                with self._condition:
-                    summary = self._color_pick_summary
-                    self._color_pick_summary = replace(
-                        summary,
-                        picks=summary.picks + 1,
-                        retried=summary.retried + 1,
-                    )
-                LOGGER.info(
-                    "Color #%02X%02X%02X took after searching a nearby hue pixel",
-                    *picker_color,
-                )
-                return None
-        return reading
-
-    def _click_picker(
-        self,
-        hue_point: tuple[float, float],
-        sv_point: tuple[float, float],
-        settings: PainterSettings,
-        epoch: int,
-        *,
-        retry: bool = False,
-    ) -> None:
-        """The two picker clicks; a retry holds them and waits twice as long."""
-
-        scale = 2.0 if retry else 1.0
-        self._safe_click(
-            hue_point, epoch, hold_floor=self._PICKER_CLICK_HOLD_SECONDS * scale
-        )
-        self._interruptible_sleep(
-            self._settle(settings.delay_after_hue_seconds) * scale,
-            epoch=epoch,
-            check_focus=True,
-        )
-        self._safe_click(
-            sv_point, epoch, hold_floor=self._PICKER_CLICK_HOLD_SECONDS * scale
-        )
-        self._interruptible_sleep(
-            self._settle(settings.delay_after_saturation_value_seconds) * scale,
-            epoch=epoch,
-            check_focus=True,
-        )
-
-    def _read_selected_color(self, expected: RGBColor, epoch: int) -> SwatchReading | None:
-        """Read the panel's color block; once more after a moment if it disagrees.
-
-        None when the block cannot be captured, which stops it being read
-        for the rest of the job rather than failing every color.
-        """
-
-        swatch = self._swatch
-        if swatch is None:
-            return None
-        try:
-            reading = read_swatch(self._screen_capture, swatch)
-            if reading.matches(expected):
-                return reading
-            self._interruptible_sleep(
-                self._SWATCH_RECHECK_SECONDS, epoch=epoch, check_focus=True
-            )
-            return read_swatch(self._screen_capture, swatch)
-        except (_RetryAction, _AbortRequested):
-            raise
-        except Exception:
-            LOGGER.warning("Could not read the panel's color block", exc_info=True)
-            self._stop_reading_picks("the color block could not be captured")
-            return None
-
-    def _locate_color_swatch(self, job: _Job) -> None:
-        """Find the panel's selected-color block, so every pick can be read back."""
-
-        settings = job.settings
-        if not settings.verify_color_picks:
-            self._stop_reading_picks("turned off")
-            return
-        if not getattr(self.input, "emits_real_input", True):
-            self._stop_reading_picks("no real input")
-            return
-        epoch = self._pause_generation_value()
-        if self._find_swatch(job.target, settings, epoch):
-            LOGGER.info(
-                "Color picks are read back from the panel's color block at %d,%d %dx%d",
-                self._swatch.left,  # type: ignore[union-attr]
-                self._swatch.top,  # type: ignore[union-attr]
-                self._swatch.width,  # type: ignore[union-attr]
-                self._swatch.height,  # type: ignore[union-attr]
-            )
-        else:
-            self._stop_reading_picks("no color block found beside the hue bar")
-            LOGGER.warning(
-                "No selected-color block was found beside the hue bar; color "
-                "picks are not read back on this job"
-            )
-
-    def _find_swatch(self, target: PaintingTarget, settings: PainterSettings, epoch: int) -> bool:
-        """Select the locator color and look for the block showing it."""
-
-        hue_point, sv_point, shown = self._picker_plan(
-            LOCATOR_COLOR, target, self._PICKER_BLIND_MARGIN_PIXELS
-        )
-        hue_bar = ScreenRect(
-            target.hue_bar.left, target.hue_bar.top, target.hue_bar.width, target.hue_bar.height
-        )
-        for attempt in range(2):
-            self._click_picker(hue_point, sv_point, settings, epoch, retry=attempt > 0)
-            self._interruptible_sleep(
-                self._SWATCH_RECHECK_SECONDS, epoch=epoch, check_focus=True
-            )
-            try:
-                found = locate_swatch(self._screen_capture, hue_bar, shown)
-            except (_RetryAction, _AbortRequested):
-                raise
-            except Exception:
-                LOGGER.warning("Could not look for the panel's color block", exc_info=True)
-                found = None
-            if found is not None:
-                self._swatch = found
-                return True
-        self._swatch = None
-        return False
-
-    def _stop_reading_picks(self, reason: str) -> None:
-        self._swatch = None
-        with self._condition:
-            self._color_pick_summary = replace(self._color_pick_summary, skipped_reason=reason)
-
     def _select_color(
         self,
         color: RGBColor,
@@ -6939,7 +6402,7 @@ class Painter:
         self._safe_click(
             normalized_point(box, 0.5, 0.5),
             epoch,
-            hold_floor=self._PICKER_CLICK_HOLD_SECONDS,
+            hold_floor=self._FIELD_CLICK_HOLD_SECONDS,
         )
         # Clicking Rust's hex field arms it to replace the existing value with
         # the next six digits. Deleting first feeds incomplete values through
@@ -7330,45 +6793,12 @@ class Painter:
             )
         return clamp_to_rect(point[0], point[1], canvas)
 
-    # Some picker-widget edge pixels ignore clicks (measured live: the hue
-    # bar's bottom two; its top edge and the S/V corner take clicks fine).
-    # The old answer was to pull every click 2% of the widget inward, which
-    # on a wrapping 360-degree hue bar silently cost 7.2 degrees of red at
-    # each end - the murica sign's flag reds all painted at 351 degrees.
-    # Now the first attempts click the exact computed point and the panel
-    # read-back decides: a swallowed click is retried progressively deeper.
-    _PICK_MARGIN_SCHEDULE_PIXELS: tuple[float, ...] = (0.0, 0.0, 2.0, 2.0, 4.0)
-    # The picker is normally exact.  If its live raster has shifted by a
-    # handful of pixels, scan only this small hue neighbourhood and require
-    # swatch read-back before allowing the next stroke.
-    _PICKER_HUE_RESCUE_OFFSETS: tuple[int, ...] = (
-        -1,
-        1,
-        -2,
-        2,
-        -3,
-        3,
-        -4,
-        4,
-        -5,
-        5,
-        -6,
-        6,
-        -7,
-        7,
-        -8,
-        8,
-    )
-    # Without a readable panel there is no way to see a swallowed click, so
-    # blind picks stay this far inside the widgets - past every dead edge
-    # pixel seen live, at a color cost of ~2 degrees of hue at the ends.
-    _PICKER_BLIND_MARGIN_PIXELS = 2.0
-
     # Rust has been observed running its paint UI at 15 FPS, where a click held
-    # shorter than one 67 ms frame can be sampled as nothing.  Picker clicks are
-    # rare (a handful per color change), so holding them across a frame costs
-    # nothing next to a silently unchanged color.
-    _PICKER_CLICK_HOLD_SECONDS = PICKER_CLICK_HOLD_SECONDS
+    # shorter than one 67 ms frame can be sampled as nothing.  Clicks that focus
+    # a field - the hex color box, the Size box - are rare (a handful per color
+    # change), so holding them across a frame costs nothing next to typing six
+    # digits into a field that never took focus.
+    _FIELD_CLICK_HOLD_SECONDS = PICKER_CLICK_HOLD_SECONDS
 
     # Every stroke's press lasts at least this long, for the same 15 FPS
     # reason: a dab, or a drag so short it would otherwise be over in a few
@@ -7868,5 +7298,4 @@ __all__ = [
     "PainterState",
     "PaintingProgress",
     "PaintingTarget",
-    "PickerDirections",
 ]

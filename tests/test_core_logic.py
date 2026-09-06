@@ -5,12 +5,6 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from app.color_mapping import (
-    map_hue_to_screen,
-    map_sv_to_screen,
-    rgb_to_hsv,
-    rgb_to_picker_coordinates,
-)
 from app.coordinates import logical_pixel_center, screen_to_logical_pixel
 from app.image_processing import (
     background_mask,
@@ -244,45 +238,6 @@ class CoordinateTests(unittest.TestCase):
         canvas = ScreenRect(-100, -50, 20, 10)
         self.assertTrue(canvas.contains(-81, -41))
         self.assertFalse(canvas.contains(-80, -41))
-
-
-class ColorMappingTests(unittest.TestCase):
-    def test_rgb_to_hsv_primary_colors(self) -> None:
-        red = rgb_to_hsv((255, 0, 0))
-        green = rgb_to_hsv(0, 255, 0)
-        blue = rgb_to_hsv((0, 0, 255))
-        self.assertAlmostEqual(red.hue, 0.0)
-        self.assertAlmostEqual(green.hue, 120.0)
-        self.assertAlmostEqual(blue.hue, 240.0)
-        self.assertEqual((red.saturation, red.value), (1.0, 1.0))
-
-    def test_hue_orientation_is_configurable(self) -> None:
-        hue_bar = ScreenRect(100, 200, 11, 101)
-        top_down = map_hue_to_screen(120, hue_bar, "top_to_bottom")
-        bottom_up = map_hue_to_screen(120, hue_bar, "bottom_to_top")
-        self.assertEqual(top_down[0], 105.0)
-        self.assertAlmostEqual(top_down[1], 200 + 100 / 3)
-        self.assertAlmostEqual(bottom_up[1], 200 + 200 / 3)
-
-    def test_saturation_and_value_orientations(self) -> None:
-        color_box = ScreenRect(-100, 50, 101, 201)
-        normal = map_sv_to_screen(0.25, 0.75, color_box)
-        reversed_axes = map_sv_to_screen(
-            0.25,
-            0.75,
-            color_box,
-            saturation_direction="right_to_left",
-            value_direction="bottom_to_top",
-        )
-        self.assertEqual(normal, (-75.0, 100.0))
-        self.assertEqual(reversed_axes, (-25.0, 200.0))
-
-    def test_combined_rgb_picker_mapping_stays_inside_rectangles(self) -> None:
-        hue_bar = ScreenRect(-20, 10, 3, 20)
-        color_box = ScreenRect(-200, -100, 100, 50)
-        points = rgb_to_picker_coordinates((255, 0, 255), hue_bar, color_box)
-        self.assertTrue(hue_bar.contains(*points.hue))
-        self.assertTrue(color_box.contains(*points.saturation_value))
 
 
 class PaintPlanTests(unittest.TestCase):
