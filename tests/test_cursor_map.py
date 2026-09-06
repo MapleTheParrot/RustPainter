@@ -306,3 +306,27 @@ def test_edge_texels_no_press_reached_are_extrapolated_outward() -> None:
     # Nor are more than two per end.
     table = AxisTable(positions=tuple(range(10, 20)), texels=(None, None, None, 3, 4, 5, 6, 7, 8, 9), count=10, pitch=1.0, origin=7.0)
     assert extend_to_edges(table) == (table, [])
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_wider_sweep_reads_dropped_presses_on_a_four_pixel_texel_sign(seed) -> None:
+    positions = sweep_positions(207, 1029, 8)
+    drops = frozenset(np.random.default_rng(seed).choice(positions[60:-60], 14, replace=False))
+    alpha = _simulate_sweep(
+        204.7, 4.02, 256, positions, 16, along_x=False,
+        anchor=721, drops=drops, other=80,
+    )
+    table = attribute_sweep(
+        alpha, positions, 16, along_x=False, interior=(247, 1195), anchor=721,
+    )
+    for position, texel in zip(table.positions, table.texels):
+        expected = None if position in drops else _expected_texel(position, 204.7, 4.02, 256)
+        assert texel == expected
+
+
+@pytest.mark.parametrize("lanes", [19, 35, 67])
+def test_recovery_lanes_and_anchors_stay_inside_the_sign(lanes) -> None:
+    offsets = lane_offsets(1029, lanes)
+    assert len(set(offsets)) == lanes
+    assert min(offsets) > 0
+    assert max(offsets) < 1029

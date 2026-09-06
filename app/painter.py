@@ -3137,9 +3137,8 @@ class Painter:
                     )
         raise RuntimeError(
             "The exact cursor map could not be proved from Rust's export after "
-            f"{attempts} attempts; no artwork was painted. The sign or view moved, "
-            "or this screen geometry cannot address its texels reliably. Reopen "
-            "the sign, keep the camera still, and calibrate its canvas again "
+            f"{attempts} attempts; no artwork was painted. Calibration could not "
+            "decode or validate the probe marks reliably. Details: "
             f"({last_error})"
         )
 
@@ -3263,8 +3262,17 @@ class Painter:
                     tables.append(sweep(along_x, lanes))
                     break
                 except SweepError as exc:
-                    if "share a texel" in str(exc) and lanes * 2 <= MAX_LANES:
-                        LOGGER.info("%s; sweeping again with %d lanes", exc, lanes * 2)
+                    if lanes * 2 <= MAX_LANES and (
+                        lanes == DEFAULT_LANES or "share a texel" in str(exc)
+                    ):
+                        # At roughly four pixels per texel, an eight-pixel
+                        # stride cannot reliably separate quantization from
+                        # a dropped press. Repeating that same sweep does not
+                        # help: spread consecutive presses farther apart and
+                        # use the conservative timing until the map is proved.
+                        hold = self._MIN_PRESS_SECONDS
+                        gap = self._STROKE_GAP_FLOOR_SECONDS
+                        LOGGER.info("%s; sweeping this axis again with %d lanes and conservative timing", exc, lanes * 2)
                         lanes *= 2
                         continue
                     raise

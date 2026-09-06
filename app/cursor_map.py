@@ -96,6 +96,8 @@ def lane_offsets(across_size: int, lanes: int) -> list[int]:
 
     gap = max(8, int(round(across_size / 40.0)))
     start = int(round(across_size * 0.3))
+    if start + (lanes - 1) * gap >= across_size * 0.85:
+        return [int(round(p)) for p in np.linspace(across_size * 0.15, across_size * 0.85, lanes)]
     return [start + k * gap for k in range(lanes)]
 
 
@@ -381,17 +383,21 @@ def attribute_sweep(
     values = _resolve_boundaries(
         positions, [table.get(p) for p in positions], pitch, origin, axis_name
     )
-    # Each texel's pixels must be contiguous: anything else is a misread export.
-    seen_end: dict[int, int] = {}
+    # Missing presses may leave holes WITHIN a texel's run.  Only a known
+    # different texel between two sightings contradicts that run.
+    finished: set[int] = set()
+    previous: int | None = None
     for position, texel in zip(positions, values):
         if texel is None:
             continue
-        if texel in seen_end and seen_end[texel] != position - 1:
+        if texel != previous and texel in finished:
             raise SweepError(
                 f"texel {texel} along {axis_name} answered to pixels that are "
                 "not contiguous"
             )
-        seen_end[texel] = position
+        if previous is not None and texel != previous:
+            finished.add(previous)
+        previous = texel
     return AxisTable(
         positions=tuple(positions),
         texels=tuple(values),

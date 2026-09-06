@@ -1647,12 +1647,26 @@ def _dot_and_run_plan() -> PaintPlan:
     )
 
 
-def test_with_an_export_the_job_sweeps_the_cursor_map_and_paints_every_texel_exactly() -> None:
+@pytest.mark.parametrize("reject_first_y_sweep", [False, True])
+def test_with_an_export_the_job_sweeps_the_cursor_map_and_paints_every_texel_exactly(monkeypatch, reject_first_y_sweep) -> None:
     """The export path: the map is read pixel by pixel off the sign's own
     export, the plan goes down as one-texel rows with jump drags, and the
     export audit finds nothing to touch up - on a sign whose cursor map is
     shifted, stretched and jittered against the rectangle."""
 
+    import app.painter as painter_module
+
+    original_reader = painter_module.attribute_sweep
+    y_lanes = []
+
+    def read_sweep(alpha, positions, lanes, **kwargs):
+        if not kwargs["along_x"]:
+            y_lanes.append(lanes)
+            if reject_first_y_sweep and len(y_lanes) == 1:
+                raise SweepError("no lattice a stride apart puts the y anchor on its texel")
+        return original_reader(alpha, positions, lanes, **kwargs)
+
+    monkeypatch.setattr(painter_module, "attribute_sweep", read_sweep)
     controller = MockInputController()
     controller.emits_real_input = True  # type: ignore[misc]
     profile = _profile_with_download()
@@ -1678,6 +1692,8 @@ def test_with_an_export_the_job_sweeps_the_cursor_map_and_paints_every_texel_exa
     assert painter.state is PainterState.COMPLETED, painter.state_reason
     grid = painter.measured_texel_grid
     assert grid is not None and grid.swept, "the map should come from the export sweep"
+    if reject_first_y_sweep:
+        assert y_lanes[:2] == [8, 16]
     assert (grid.columns, grid.rows) == (128, 64)
     executed = painter.executed_plan
     assert executed is not None and all(g.brush_diameter == 1 for g in executed.color_groups)
