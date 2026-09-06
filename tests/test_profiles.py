@@ -146,11 +146,11 @@ def test_fixed_ui_calibrations_are_shared_without_sharing_the_sign(tmp_path) -> 
     second = store.create("Banner", canvas=Rect(20, 30, 600, 200))
 
     assert second.canvas == Rect(20, 30, 600, 200)
-    assert second.save_button is None
     for field in (
         "hex_color_box",
         "brush_size_box",
         "clear_button",
+        "save_button",
         "download_button",
     ):
         assert getattr(second, field) == getattr(first, field)
@@ -158,6 +158,10 @@ def test_fixed_ui_calibrations_are_shared_without_sharing_the_sign(tmp_path) -> 
     second.hex_color_box = Rect(1320, 410, 30, 310)
     store.save(second)
     assert store.require(first.id).hex_color_box == second.hex_color_box
+
+    second.save_button = Rect(1510, 860, 120, 36)
+    store.save(second)
+    assert store.require(first.id).save_button == second.save_button
 
 
 def test_legacy_profiles_inherit_the_newest_available_shared_rectangles(tmp_path) -> None:

@@ -46,6 +46,7 @@ SHARED_CALIBRATION_FIELDS: tuple[str, ...] = (
     "circle_brush_button",
     "square_brush_button",
     "clear_button",
+    "save_button",
     "download_button",
 )
 
