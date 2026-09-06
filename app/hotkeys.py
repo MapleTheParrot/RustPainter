@@ -121,11 +121,13 @@ def is_supported_hotkey(value: object) -> bool:
 class HotkeyBindings:
     start_resume: HotkeySpec | int | str = "CTRL+ALT+S"
     abort: HotkeySpec | int | str = "CTRL+ALT+X"
+    toggle_boxes: HotkeySpec | int | str = "CTRL+ALT+B"
 
     def normalized(self) -> "HotkeyBindings":
         return HotkeyBindings(
             HotkeySpec.parse(self.start_resume),
             HotkeySpec.parse(self.abort),
+            HotkeySpec.parse(self.toggle_boxes),
         )
 
     @classmethod
@@ -133,6 +135,7 @@ class HotkeyBindings:
         return cls(
             start_resume=values.get("start_resume", "CTRL+ALT+S"),
             abort=values.get("abort", "CTRL+ALT+X"),
+            toggle_boxes=values.get("toggle_boxes", "CTRL+ALT+B"),
         )
 
 
@@ -160,12 +163,13 @@ class GlobalHotkeyManager:
     another queued bridge) instead of touching widgets directly.
     """
 
-    _IDS = {"start_resume": 0xB100, "abort": 0xB102}
+    _IDS = {"start_resume": 0xB100, "abort": 0xB102, "toggle_boxes": 0xB103}
 
     def __init__(
         self,
         on_start_resume: Callable[[], None] | None = None,
         on_abort: Callable[[], None] | None = None,
+        on_toggle_boxes: Callable[[], None] | None = None,
         *,
         bindings: HotkeyBindings | Mapping[str, int | str | HotkeySpec] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
@@ -180,6 +184,7 @@ class GlobalHotkeyManager:
         self._callbacks: dict[str, Callable[[], None] | None] = {
             "start_resume": on_start_resume,
             "abort": on_abort,
+            "toggle_boxes": on_toggle_boxes,
         }
         self._on_error = on_error
         self._thread: threading.Thread | None = None
@@ -208,11 +213,13 @@ class GlobalHotkeyManager:
         *,
         on_start_resume: Callable[[], None] | None = None,
         on_abort: Callable[[], None] | None = None,
+        on_toggle_boxes: Callable[[], None] | None = None,
     ) -> None:
         with self._lock:
             self._callbacks.update(
                 start_resume=on_start_resume,
                 abort=on_abort,
+                toggle_boxes=on_toggle_boxes,
             )
 
     def start(self, timeout: float = 2.0) -> bool:
@@ -282,6 +289,7 @@ class GlobalHotkeyManager:
         return (
             ("start_resume", normalized.start_resume),
             ("abort", normalized.abort),
+            ("toggle_boxes", normalized.toggle_boxes),
         )  # type: ignore[return-value]
 
     def _message_loop(self) -> None:
@@ -317,9 +325,10 @@ class GlobalHotkeyManager:
             with self._lock:
                 self._running = True
             LOGGER.info(
-                "Global hotkeys registered: start/pause=%s abort=%s",
+                "Global hotkeys registered: start/pause=%s abort=%s boxes=%s",
                 self.bindings.start_resume,
                 self.bindings.abort,
+                self.bindings.toggle_boxes,
             )
             self._started.set()
 

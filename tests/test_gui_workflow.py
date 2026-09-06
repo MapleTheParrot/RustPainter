@@ -185,6 +185,15 @@ def test_hotkey_recorder_waits_for_enter_before_committing(
     assert window._settings_document()["hotkeys"]["start_resume"] == "CTRL+ALT+Q"
 
 
+def test_show_boxes_hotkey_toggles_the_calibration_checkbox(window: MainWindow) -> None:
+    assert window.toggle_boxes_hotkey_combo.currentText() == "CTRL+ALT+B"
+    assert window.show_calibration_check.isChecked()
+
+    window._hotkey_toggle_boxes()
+
+    assert not window.show_calibration_check.isChecked()
+
+
 def test_managed_ui_scale_rejects_a_profile_calibrated_at_another_scale(
     window: MainWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5202,5 +5211,4 @@ def test_switching_sessions_stops_a_paused_job_and_keeps_its_place(
     assert painter.aborted == ["switched paint sessions"]
     window._painter = None
     qtbot.waitUntil(lambda: window._image_path == small_path, timeout=5000)
-
 
