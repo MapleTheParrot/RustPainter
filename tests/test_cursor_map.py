@@ -90,15 +90,14 @@ def test_a_sweep_reads_every_pixel_to_its_texel_including_beyond_the_rectangle()
     assert runs[0][0] >= left - 8 and runs[-1][1] > left + width  # the last texels lie past the rectangle
 
 
-def test_default_sweep_margin_reaches_the_ornate_xxl_cursor_edges() -> None:
-    """The visible rectangle can be 16 px narrower than the cursor's quad."""
+def test_default_sweep_never_leaves_the_user_calibrated_canvas() -> None:
+    """Pixels outside this rectangle may be destructive Rust UI controls."""
 
     left, width = 100, 1785
     positions = sweep_positions(left, width)
-    assert positions[0] == left - SWEEP_MARGIN_PIXELS
-    assert positions[-1] == left + width + SWEEP_MARGIN_PIXELS - 1
-    assert positions[0] <= left - 16
-    assert positions[-1] >= left + width + 15
+    assert SWEEP_MARGIN_PIXELS == 0
+    assert positions[0] == left
+    assert positions[-1] == left + width - 1
 
 
 def test_a_sweep_survives_boundary_jitter_because_nothing_is_fitted() -> None:

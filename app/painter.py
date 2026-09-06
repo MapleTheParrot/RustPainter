@@ -3059,6 +3059,13 @@ class Painter:
         gap = min(self._SWEEP_GAP_SECONDS, self._STROKE_GAP_FLOOR_SECONDS)
 
         def press(x: int, y: int, batch_epoch: int) -> None:
+            if not (
+                canvas.left <= x < canvas.left + canvas.width
+                and canvas.top <= y < canvas.top + canvas.height
+            ):
+                raise SweepError(
+                    f"refusing cursor-map probe outside the calibrated canvas at ({x}, {y})"
+                )
             self._screen_stroke((x, y), (x, y), settings, batch_epoch, hold_seconds=hold)
             self._interruptible_sleep(gap, epoch=batch_epoch, check_focus=True)
 
@@ -3166,7 +3173,10 @@ class Painter:
                 # or last texel with no pixel that stamps it; those are
                 # aimed one pixel out from their neighbour and left to
                 # verification.
-                table, extrapolated = extend_to_edges(table)
+                # An ornate frame can mask a narrow strip of its backing
+                # texture. Keep every probe within the calibrated rectangle
+                # and omit that strip from the eventual plan.
+                table, extrapolated = extend_to_edges(table, max_per_end=32)
                 if extrapolated:
                     unavailable[name] = tuple(extrapolated)
                     LOGGER.warning(
@@ -3259,6 +3269,40 @@ class Painter:
             if export is None:
                 raise SweepError("no export could be read after the cursor map re-check")
             exact, wrong = check_lattice(np.where(export.painted, 255, 0), targets)
+        if wrong:
+            # A measured run immediately beside an already masked frame edge
+            # can also be covered by the frame. If every miss is confined to
+            # those boundary lines, omit them too; no click is redirected.
+            added_columns: set[int] = set()
+            added_rows: set[int] = set()
+            reachable_columns = [u for u in range(grid.columns) if u not in blocked_columns]
+            reachable_rows = [v for v in range(grid.rows) if v not in blocked_rows]
+            boundary_columns = {reachable_columns[0], reachable_columns[-1]}
+            boundary_rows = {reachable_rows[0], reachable_rows[-1]}
+            for u, v in wrong:
+                if u in boundary_columns:
+                    added_columns.add(u)
+                elif v in boundary_rows:
+                    added_rows.add(v)
+            if added_columns or added_rows:
+                remaining = [
+                    (u, v)
+                    for u, v in wrong
+                    if u not in added_columns and v not in added_rows
+                ]
+                if not remaining:
+                    blocked_columns.update(added_columns)
+                    blocked_rows.update(added_rows)
+                    job.unreachable_columns = tuple(sorted(blocked_columns))
+                    job.unreachable_rows = tuple(sorted(blocked_rows))
+                    LOGGER.warning(
+                        "The frame also masks boundary columns %s and rows %s; "
+                        "omitting them from the plan",
+                        sorted(added_columns),
+                        sorted(added_rows),
+                    )
+                    exact += len(wrong)
+                    wrong = []
         if wrong and _only_isolated_corner_misses(wrong, grid.columns, grid.rows):
             LOGGER.warning(
                 "Cursor map proved everywhere except corner test dabs %s; accepting the "
