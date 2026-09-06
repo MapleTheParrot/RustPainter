@@ -35,6 +35,7 @@ def test_settings_store_deep_merges_new_defaults_and_persists_updates(tmp_path) 
             {
                 "image": {"color_count": 64},
                 "painting": {"brush_size": 0.0},
+                "game": {"manage_ui_scale": True, "painting_ui_scale": 0.5},
                 "future_section": {"keep_me": True},
             }
         ),
@@ -46,7 +47,8 @@ def test_settings_store_deep_merges_new_defaults_and_persists_updates(tmp_path) 
 
     assert loaded["image"]["color_count"] == 64
     assert loaded["image"]["scale_mode"] == "fit"
-    assert loaded["painting"]["brush_size"] == 0.0
+    assert "brush_size" not in loaded["painting"]
+    assert "game" not in loaded
     assert loaded["future_section"] == {"keep_me": True}
 
     updated = store.set("safety.countdown_seconds", 5)
@@ -180,7 +182,6 @@ def test_painting_delay_and_unknown_keys_survive_round_trip(tmp_path) -> None:
             {"image": {"text_overlay": {"layers": [_text_layer(x=2.0)]}}},
             "layers\\[0\\].x",
         ),
-        ({"painting": {"brush_size": 1.01}}, "brush_size"),
         (
             {"painting": {"stroke_speed_pixels_per_second": float("nan")}},
             "stroke_speed",
@@ -216,32 +217,6 @@ def test_hotkey_defaults_work_without_a_function_key_row() -> None:
         "abort": "CTRL+ALT+B",
         "toggle_boxes": "CTRL+ALT+O",
     }
-
-
-def test_session_ui_scale_defaults_are_safe_for_existing_profiles() -> None:
-    from app.settings import DEFAULT_SETTINGS
-
-    game = DEFAULT_SETTINGS["game"]
-    assert game == {
-        "manage_ui_scale": False,
-        "painting_ui_scale": 0.5,
-        "normal_ui_scale": 1.0,
-        "console_key": "F1",
-    }
-
-
-@pytest.mark.parametrize(
-    "patch",
-    [
-        {"game": {"manage_ui_scale": "yes"}},
-        {"game": {"painting_ui_scale": 0.49}},
-        {"game": {"normal_ui_scale": 1.01}},
-        {"game": {"console_key": "WIN+F1"}},
-    ],
-)
-def test_settings_reject_invalid_session_ui_scale_values(tmp_path, patch) -> None:
-    with pytest.raises(SettingsError, match="game"):
-        SettingsStore(tmp_path / "settings.json").save(patch)
 
 
 def test_settings_accept_user_recorded_hotkeys(

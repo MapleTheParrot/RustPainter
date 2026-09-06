@@ -753,21 +753,15 @@ class DryRunInputController(MockInputController):
             LOGGER.debug("Dry run: %s mouse up", _coerce_button(button).value)
 
 
-# Short aliases make dependency injection at the GUI boundary pleasant.
-WindowsInputController = SendInputController
-MockInput = MockInputController
-
 
 __all__ = [
     "DryRunInputController",
     "InputController",
     "InputEvent",
-    "MockInput",
     "MockInputController",
     "MouseButton",
     "SendInputController",
     "create_system_input_controller",
-    "WindowsInputController",
     "virtual_key_code",
     "virtual_key_name",
 ]

@@ -25,8 +25,8 @@ from PySide6.QtWidgets import (
 from .assets import asset_path
 
 
-# 4: guided painting-scale setup and confidence-gated canvas fitting.
-TUTORIAL_VERSION = 4
+# 5: setup at the player's existing Rust UI scale.
+TUTORIAL_VERSION = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,13 +38,11 @@ class TutorialStep:
 
 TUTORIAL_STEPS: tuple[TutorialStep, ...] = (
     TutorialStep(
-        "Choose the painting UI scale",
-        "For more placement room, optionally enable temporary UI scaling "
-        "under Settings > Rust and enter your actual normal scale. The guided "
-        "setup and each real paint session apply the smaller scale only while "
-        "needed, then restore your normal scale. Verify the console key first; "
-        "compact keyboards may need Ctrl+F1.",
-        "tutorial-rust-console",
+        "Use your usual Rust UI scale",
+        "RustPainter detects and calibrates the painting view at whatever UI "
+        "scale you already use. Leave Rust's UI scale where you want it, then "
+        "run the guided setup after opening a sign.",
+        "tutorial-prepare-rust",
     ),
     TutorialStep(
         "Open the sign in Rust",

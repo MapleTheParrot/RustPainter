@@ -350,6 +350,7 @@ class CalibrationProfile:
         self.value_direction = ValueDirection.TOP_BRIGHT.value
         if not isinstance(self.metadata, dict):
             raise ProfileDataError("profile metadata must be a JSON object")
+        self.metadata.pop("rust_ui_scale", None)
 
     @classmethod
     def new(cls, name: str = "New Profile", **values: Any) -> "CalibrationProfile":
@@ -537,10 +538,6 @@ class ProfileStore:
         with self._lock:
             profiles, _ = self._load()
             return profiles
-
-    # Friendly aliases for GUI code and older prototypes.
-    load = list_profiles
-    all = list_profiles
 
     def get(self, profile_id_or_name: str) -> Profile | None:
         lookup = str(profile_id_or_name).strip()

@@ -28,7 +28,7 @@ DEFAULT_EXPECTED_PROCESS_NAME = "RustClient.exe"
 # 2: stroke merging defaults on.  Merging never changes the painted result,
 #    only how many strokes it takes, so a saved "off" from before that was
 #    understood is lifted to "balanced" once.
-SETTINGS_SCHEMA_VERSION = 2
+SETTINGS_SCHEMA_VERSION = 3
 DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent.parent / "data" / "settings.json"
 
 
@@ -134,7 +134,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         },
     },
     "painting": {
-        "brush_size": 0.15,
         "apply_brush_size": True,
         # Reuse a saved brush/grid measurement when a passive edge check proves
         # the same sign is still aligned. Any doubt falls back to full probes.
@@ -169,14 +168,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         # presses, and the check misread painted cells as missing.
         "confirm_strokes": False,
         "confirm_max_rounds": 4,
-    },
-    "game": {
-        # Opt-in for existing installs because every saved rectangle must have
-        # been calibrated at the managed painting scale.
-        "manage_ui_scale": False,
-        "painting_ui_scale": 0.5,
-        "normal_ui_scale": 1.0,
-        "console_key": "F1",
     },
     "timelapse": {
         # Capture the calibrated canvas region while painting, one PNG frame
@@ -261,6 +252,11 @@ def _migrate(settings: dict[str, Any], stored_version: Any) -> None:
                 "Stroke merging was off in the saved settings; it is now "
                 "balanced, which paints the same picture in fewer strokes"
             )
+    if isinstance(painting, dict):
+        painting.pop("brush_size", None)
+    # UI scale is entirely owned by the player. Older builds temporarily
+    # changed it through Rust's console and stored restoration settings.
+    settings.pop("game", None)
 
 
 def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
@@ -279,7 +275,6 @@ def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[st
 def _validate(settings: Mapping[str, Any]) -> None:
     image = settings.get("image")
     painting = settings.get("painting")
-    game = settings.get("game")
     timelapse = settings.get("timelapse")
     hotkeys = settings.get("hotkeys")
     safety = settings.get("safety")
@@ -288,7 +283,6 @@ def _validate(settings: Mapping[str, Any]) -> None:
     for label, section in (
         ("image", image),
         ("painting", painting),
-        ("game", game),
         ("timelapse", timelapse),
         ("hotkeys", hotkeys),
         ("safety", safety),
@@ -474,7 +468,6 @@ def _validate(settings: Mapping[str, Any]) -> None:
 
     assert isinstance(painting, Mapping)
     nonnegative = {
-        "brush_size",
         "mouse_down_duration_seconds",
         "delay_after_hue_seconds",
         "delay_after_saturation_value_seconds",
@@ -497,8 +490,6 @@ def _validate(settings: Mapping[str, Any]) -> None:
             raise SettingsError(f"painting.{key} must be positive")
         if key in nonnegative and value < 0:
             raise SettingsError(f"painting.{key} cannot be negative")
-    if float(painting["brush_size"]) > 1:
-        raise SettingsError("painting.brush_size must be between 0 and 1")
     if not isinstance(painting.get("apply_brush_size"), bool):
         raise SettingsError("painting.apply_brush_size must be true or false")
     if not isinstance(painting.get("reuse_calibration"), bool):
@@ -538,24 +529,6 @@ def _validate(settings: Mapping[str, Any]) -> None:
         or not 1 <= confirm_rounds <= 8
     ):
         raise SettingsError("painting.confirm_max_rounds must be an integer from 1 to 8")
-
-    assert isinstance(game, Mapping)
-    if not isinstance(game.get("manage_ui_scale"), bool):
-        raise SettingsError("game.manage_ui_scale must be true or false")
-    from .game_console import validate_console_key, validate_ui_scale
-
-    try:
-        validate_ui_scale(game.get("painting_ui_scale"))
-    except ValueError as exc:
-        raise SettingsError(f"game.painting_ui_scale: {exc}") from exc
-    try:
-        validate_ui_scale(game.get("normal_ui_scale"))
-    except ValueError as exc:
-        raise SettingsError(f"game.normal_ui_scale: {exc}") from exc
-    try:
-        validate_console_key(game.get("console_key"))
-    except ValueError as exc:
-        raise SettingsError(f"game.console_key: {exc}") from exc
 
     assert isinstance(timelapse, Mapping)
     for key in ("enabled", "capture_final_frame"):

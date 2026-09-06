@@ -1074,11 +1074,6 @@ def process_image(
     return ProcessedImage(quantized, paint_mask.copy(), options.color_count)
 
 
-# Useful naming aliases for callers and tests.
-fit_size = calculate_fit_size
-fill_size = calculate_fill_size
-resize_image = scale_image
-
 
 __all__ = [
     "CROP_CENTERING",
@@ -1092,15 +1087,12 @@ __all__ = [
     "detect_background_color",
     "detect_background_colors",
     "fill_crop_box",
-    "fill_size",
-    "fit_size",
     "load_image",
     "SHARPEN_AMOUNTS",
     "is_reduction",
     "process_image",
     "quantize_image",
     "remove_background",
-    "resize_image",
     "scale_image",
     "sharpen_image",
 ]

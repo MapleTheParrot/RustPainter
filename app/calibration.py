@@ -1239,14 +1239,10 @@ def select_screen_rect(
             parent.activateWindow()
 
 
-# Descriptive alias used by the main-window calibration button handler.
-calibrate_rectangle = select_screen_rect
-
 
 __all__ = [
     "CalibrationOverlay",
     "CalibrationPreviewOverlay",
-    "calibrate_rectangle",
     "capture_display_metadata",
     "enable_per_monitor_dpi_awareness",
     "physical_cursor_position",

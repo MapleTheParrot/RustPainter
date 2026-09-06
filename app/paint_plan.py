@@ -544,17 +544,12 @@ def generate_paint_plan(
 
 
 # Names that read naturally in worker/controller code.
-build_paint_plan = generate_paint_plan
-create_paint_plan = generate_paint_plan
-
 
 __all__ = [
     "ColorOrder",
     "PaintPlanTiming",
     "analyze_paint_plan",
-    "build_paint_plan",
     "count_unmerged_strokes",
-    "create_paint_plan",
     "generate_horizontal_runs",
     "generate_merged_color_groups",
     "generate_paint_plan",

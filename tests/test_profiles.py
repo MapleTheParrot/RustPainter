@@ -93,6 +93,7 @@ def test_profile_deserializer_accepts_legacy_names_and_rect_edges() -> None:
         "hue_direction": "top_bottom",
         "saturation_direction": "left_low_right_high",
         "value_direction": "top_bright_bottom_dark",
+        "metadata": {"rust_ui_scale": 0.5, "notes": "keep"},
     }
 
     profile = Profile.from_dict(value)
@@ -104,6 +105,7 @@ def test_profile_deserializer_accepts_legacy_names_and_rect_edges() -> None:
     assert profile.saturation_direction == "left_low"
     assert profile.value_direction == "top_bright"
     assert profile.brush_size_box is None
+    assert profile.metadata == {"notes": "keep"}
 
 
 def test_profile_store_crud_and_default_survive_reload(tmp_path) -> None:
