@@ -46,7 +46,7 @@ from .cursor_map import (
     sweep_positions,
     unread_positions,
 )
-from .native_plan import is_native, nativize_plan, stroke_index_map
+from .native_plan import is_native, nativize_plan, omit_unreachable_texels, stroke_index_map
 from .input_controller import InputController, MouseButton
 from .models import PaintPlan, RGBColor, ScreenRect, Stroke
 from .paint_timing import (
@@ -742,6 +742,10 @@ class _Job:
     # export was read on this job.  Texel-exact, so the grid probe holds
     # its count to it when its ladder disagrees.
     export_size: tuple[int, int] | None = None
+    # Texture edges which Rust's own export proved the visible frame masks.
+    # They are omitted from the native plan rather than aimed at a neighbour.
+    unreachable_columns: tuple[int, ...] = ()
+    unreachable_rows: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -3155,6 +3159,7 @@ class Painter:
                         continue
                     raise
         x_table, y_table = tables
+        unavailable: dict[str, tuple[int, ...]] = {"column": (), "row": ()}
         for name, table in (("column", x_table), ("row", y_table)):
             if table.unreachable:
                 # A frame drawn over the texture's edge can leave its first
@@ -3163,6 +3168,7 @@ class Painter:
                 # verification.
                 table, extrapolated = extend_to_edges(table)
                 if extrapolated:
+                    unavailable[name] = tuple(extrapolated)
                     LOGGER.warning(
                         "%s %s of this sign answered to no press (the frame likely "
                         "covers them); aiming them one pixel beyond their neighbour",
@@ -3184,6 +3190,8 @@ class Painter:
                     "screen (stand closer, raise the resolution or the UI scale) and "
                     "calibrate again."
                 )
+        job.unreachable_columns = unavailable["column"]
+        job.unreachable_rows = unavailable["row"]
         grid = grid_from_tables(x_table, y_table)
         LOGGER.info(
             "Cursor map swept from the export: %dx%d texels; columns answer to x %d-%d "
@@ -3203,7 +3211,28 @@ class Painter:
         self._clear_canvas(job, quiet=True)
         batch_epoch = self._pause_generation_value()
         self._select_color(self._SWEEP_COLOR, target, settings, batch_epoch, apply_correction=False)
-        targets = lattice_targets(grid.columns, grid.rows, *self._SWEEP_CHECK_LATTICE)
+        blocked_columns = set(job.unreachable_columns)
+        blocked_rows = set(job.unreachable_rows)
+        targets = [
+            target
+            for target in lattice_targets(grid.columns, grid.rows, *self._SWEEP_CHECK_LATTICE)
+            if target[0] not in blocked_columns and target[1] not in blocked_rows
+        ]
+        # Explicitly prove the reachable rows and columns next to a masked edge.
+        sample_columns = sorted({u for u, _v in targets})
+        sample_rows = sorted({v for _u, v in targets})
+        reachable_columns = [u for u in range(grid.columns) if u not in blocked_columns]
+        reachable_rows = [v for v in range(grid.rows) if v not in blocked_rows]
+        edge_targets = {
+            (u, v)
+            for u in (reachable_columns[0], reachable_columns[-1])
+            for v in sample_rows
+        } | {
+            (u, v)
+            for u in sample_columns
+            for v in (reachable_rows[0], reachable_rows[-1])
+        }
+        targets = sorted(set(targets) | edge_targets, key=lambda point: (point[1], point[0]))
         self._update_progress_state(
             PainterState.RUNNING,
             f"Proving the cursor map with {len(targets)} dabs",
@@ -3258,11 +3287,18 @@ class Painter:
         grid = job.texel_grid
         if grid is None or not grid.swept:
             return
-        if is_native(job.plan, grid.columns, grid.rows):
+        blocked = bool(job.unreachable_columns or job.unreachable_rows)
+        if is_native(job.plan, grid.columns, grid.rows) and not blocked:
             return
         before = job.plan
-        job.plan = nativize_plan(before, grid.columns, grid.rows)
-        origins = stroke_index_map(before, job.plan)
+        native = nativize_plan(before, grid.columns, grid.rows)
+        origins = stroke_index_map(before, native)
+        if blocked:
+            native, retained = omit_unreachable_texels(
+                native, set(job.unreachable_columns), set(job.unreachable_rows)
+            )
+            origins = [origins[index] for index in retained]
+        job.plan = native
         job.stroke_origins = tuple(origins)
         job.original_total = before.stroke_count
         if job.start_stroke > 0:
@@ -3283,6 +3319,12 @@ class Painter:
             grid.rows,
             job.plan.stroke_count,
         )
+        if blocked:
+            LOGGER.warning(
+                "Omitted frame-masked texture edges from the plan: columns %s, rows %s",
+                list(job.unreachable_columns),
+                list(job.unreachable_rows),
+            )
 
     @property
     def executed_plan(self) -> PaintPlan | None:

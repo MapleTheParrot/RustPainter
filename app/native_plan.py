@@ -119,6 +119,61 @@ def nativize_plan(plan: PaintPlan, columns: int, rows: int) -> PaintPlan:
     return native
 
 
+def omit_unreachable_texels(
+    plan: PaintPlan,
+    columns: set[int] | frozenset[int],
+    rows: set[int] | frozenset[int],
+) -> tuple[PaintPlan, tuple[int, ...]]:
+    """Remove texels the painting UI proved it cannot address.
+
+    ``plan`` must already be native.  Runs are trimmed or split around blocked
+    columns, and blocked rows are removed.  The returned indices identify the
+    source stroke for every retained stroke so progress can keep referring to
+    the user's original plan.
+    """
+
+    if not is_native(plan, plan.width, plan.height):
+        raise ValueError("Only a native one-texel plan can omit unreachable texels")
+    groups: list[ColorGroup] = []
+    retained: list[int] = []
+    source_index = 0
+    for group in plan.color_groups:
+        strokes: list[Stroke] = []
+        covered = 0
+        for stroke in group.strokes:
+            if stroke.start_y in rows:
+                source_index += 1
+                continue
+            low, high = sorted((stroke.start_x, stroke.end_x))
+            segments: list[tuple[int, int]] = []
+            start: int | None = None
+            for column in range(low, high + 1):
+                if column not in columns:
+                    start = column if start is None else start
+                elif start is not None:
+                    segments.append((start, column - 1))
+                    start = None
+            if start is not None:
+                segments.append((start, high))
+            if stroke.end_x < stroke.start_x:
+                segments.reverse()
+            for first, last in segments:
+                if stroke.end_x < stroke.start_x:
+                    first, last = last, first
+                strokes.append(Stroke(first, stroke.start_y, last, stroke.end_y))
+                covered += abs(last - first) + 1
+                retained.append(source_index)
+            source_index += 1
+        groups.append(ColorGroup(group.color, tuple(strokes), covered, 1))
+    result = PaintPlan(
+        width=plan.width,
+        height=plan.height,
+        color_groups=tuple(groups),
+        unpainted_pixels=plan.width * plan.height - _painted_texels(groups, plan.width, plan.height),
+    )
+    return result, tuple(retained)
+
+
 def _painted_texels(groups: list[ColorGroup], columns: int, rows: int) -> int:
     import numpy as np
 
@@ -170,5 +225,6 @@ __all__ = [
     "cell_span",
     "is_native",
     "nativize_plan",
+    "omit_unreachable_texels",
     "stroke_index_map",
 ]

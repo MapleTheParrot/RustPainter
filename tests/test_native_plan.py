@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from app.models import ColorGroup, PaintPlan, Stroke
-from app.native_plan import cell_span, is_native, nativize_plan, stroke_index_map
+from app.native_plan import cell_span, is_native, nativize_plan, omit_unreachable_texels, stroke_index_map
 from app.verification import plan_layers
 
 
@@ -25,6 +25,19 @@ def test_a_native_single_brush_plan_is_left_alone() -> None:
     plan = PaintPlan(4, 2, (ColorGroup((1, 2, 3), (Stroke(0, 0, 3, 0),), 4),))
     assert is_native(plan, 4, 2)
     assert nativize_plan(plan, 4, 2) is plan
+
+
+def test_unreachable_frame_edges_are_removed_without_painting_their_neighbours() -> None:
+    plan = PaintPlan(
+        8,
+        3,
+        (ColorGroup((1, 2, 3), (Stroke(0, 0, 7, 0), Stroke(7, 1, 0, 1), Stroke(0, 2, 7, 2)), 24),),
+    )
+    clipped, sources = omit_unreachable_texels(plan, {0, 7}, {2})
+    assert clipped.color_groups[0].strokes == (Stroke(1, 0, 6, 0), Stroke(6, 1, 1, 1))
+    assert clipped.color_groups[0].pixel_count == 12
+    assert clipped.unpainted_pixels == 12
+    assert sources == (0, 1)
 
 
 def test_a_coarse_plan_expands_to_the_rows_of_every_cell_in_painting_order() -> None:
