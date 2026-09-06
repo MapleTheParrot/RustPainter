@@ -1768,6 +1768,9 @@ class Painter:
 
         settings = job.settings
         grid = job.target.texel_grid
+        if grid is not None and grid.swept and not self._EXPORT_CURSOR_SWEEP_ENABLED:
+            LOGGER.info("Ignoring a stored experimental cursor map; using the calibrated rectangle")
+            return
         if not settings.measure_texel_grid or grid is None:
             if self._plan_is_finer_than_rectangle_aim(job):
                 LOGGER.warning(
@@ -2324,7 +2327,9 @@ class Painter:
                     # better aim than the brush-model fallback, which at
                     # native resolution scatters detail by half a texel.
                     stored = job.target.texel_grid
-                    if stored.agrees_with(job.target.canvas):
+                    if stored.agrees_with(job.target.canvas) and (
+                        not stored.swept or self._EXPORT_CURSOR_SWEEP_ENABLED
+                    ):
                         job.texel_grid = stored
                         with self._condition:
                             self._measured_texel_grid = stored
@@ -2374,6 +2379,7 @@ class Painter:
             not settings.reuse_calibration
             or model is None
             or grid is None
+            or (grid.swept and not self._EXPORT_CURSOR_SWEEP_ENABLED)
             or not grid.agrees_with(target.canvas)
             or (
                 settings.measure_dab_size
@@ -2957,6 +2963,14 @@ class Painter:
     _EDGE_MARGIN_FRACTION = 0.02
     _EDGE_MARGIN_MIN_PIXELS = 8
 
+    # Quarantined from normal painting. The export sweep requires every
+    # backing-texture texel to be addressable, which is incompatible with
+    # keeping input inside the user's calibrated rectangle on framed signs.
+    # Use the existing screen-based grid measurement until the sweep has
+    # been validated end to end against that case. Only diagnostics/tests
+    # should explicitly enable it; a calibrated download button is not opt-in.
+    _EXPORT_CURSOR_SWEEP_ENABLED = False
+
     # The sweep's own press timing, before this sign's timing has been probed:
     # a fraction of the frame floor, well above the shortest press the game
     # was measured to take (100 of 100 at 6 ms, gap 0).
@@ -2985,6 +2999,9 @@ class Painter:
 
         settings = job.settings
         target = job.target
+        if not self._EXPORT_CURSOR_SWEEP_ENABLED:
+            LOGGER.info("Using screen-based calibration; experimental export cursor sweep is disabled")
+            return None
         if (
             not settings.measure_texel_grid
             or not settings.apply_brush_size
@@ -4623,7 +4640,10 @@ class Painter:
             # less precisely and for one spot only, so the grid replaces it.
             # The mouse stays on the texture, where the game takes clicks.
             bias = (0.0, 0.0)
-            clamp_canvas = grid.clamp_rect(target.canvas)
+            clamp_canvas = (
+                grid.clamp_rect(target.canvas)
+                if self._EXPORT_CURSOR_SWEEP_ENABLED else target.canvas
+            )
             # The plan and the grid should agree exactly; when a stale plan
             # is a texel or two off the freshly measured grid, cells map onto
             # texels one to one rather than being stretched - a uniform

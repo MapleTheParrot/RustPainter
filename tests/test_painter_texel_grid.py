@@ -1496,6 +1496,49 @@ def _profile_with_download() -> CalibrationProfile:
     return profile
 
 
+def test_stored_experimental_maps_do_not_restart_export_calibration(monkeypatch) -> None:
+    from dataclasses import replace
+    from app.texel_grid import TexelGridModel
+
+    profile = _profile_with_download()
+    grid = TexelGridModel(
+        columns=128, rows=64, pitch_x=5.0, pitch_y=5.0,
+        origin_x=100.0, origin_y=100.0,
+        aim_columns=tuple((100 + 5 * u, 104 + 5 * u) for u in range(128)),
+        aim_rows=tuple((100 + 5 * v, 104 + 5 * v) for v in range(64)),
+    )
+    target = replace(
+        PaintingTarget.from_profile(profile), texel_grid=grid,
+        brush_size_model=object(),
+    )
+    painter = Painter(MockInputController())
+    job = _Job(_dab_plan(), target, _settings())
+
+    def forbidden(*_args):
+        pytest.fail("Stored export maps must not trigger input or export checks")
+
+    monkeypatch.setattr(painter, "_check_stored_cursor_map", forbidden)
+    monkeypatch.setattr(painter, "_move", forbidden)
+    assert not painter._reuse_saved_calibration(job)
+    painter._adopt_stored_texel_grid(job)
+    assert job.texel_grid is None
+
+
+def test_normal_grid_aim_uses_the_canvas_as_a_hard_boundary() -> None:
+    from app.texel_grid import TexelGridModel
+
+    target = PaintingTarget.from_profile(_profile())
+    grid = TexelGridModel(
+        columns=128, rows=64, pitch_x=5.0, pitch_y=5.0,
+        origin_x=99.0, origin_y=99.0,
+    )
+    painter = Painter(MockInputController())
+    job = _Job(_dab_plan(), target, _settings(), texel_grid=grid)
+    assert grid.agrees_with(target.canvas)
+    aiming = painter._aiming(job, job.plan)
+    assert aiming.clamp_canvas == target.canvas
+
+
 def test_a_failed_exact_cursor_sweep_retries_then_stops_before_fallback() -> None:
     """The live Ornate Large failure must not become a staircase-painted job.
 
@@ -1510,6 +1553,7 @@ def test_a_failed_exact_cursor_sweep_retries_then_stops_before_fallback() -> Non
     profile = _profile_with_download()
     target = PaintingTarget.from_profile(profile)
     painter = Painter(controller, screen_capture=lambda rect: Image.new("RGB", (rect.width, rect.height)))
+    painter._EXPORT_CURSOR_SWEEP_ENABLED = True
     attempts: list[int] = []
     clears: list[int] = []
 
@@ -1656,6 +1700,8 @@ def test_with_an_export_the_job_sweeps_the_cursor_map_and_paints_every_texel_exa
 
     import app.painter as painter_module
 
+    monkeypatch.setattr(Painter, "_EXPORT_CURSOR_SWEEP_ENABLED", True)
+
     original_reader = painter_module.attribute_sweep
     y_lanes = []
 
@@ -1711,7 +1757,8 @@ def test_with_an_export_the_job_sweeps_the_cursor_map_and_paints_every_texel_exa
         assert (final.rgb[cells] == np.asarray(color, dtype=np.float32)).all()
 
 
-def test_a_probe_that_miscounts_is_held_to_the_profiles_sign_size(monkeypatch) -> None:
+@pytest.mark.parametrize("has_download", [False, True])
+def test_a_probe_that_miscounts_is_held_to_the_profiles_sign_size(monkeypatch, has_download) -> None:
     """The live XXL failure: no usable export sweep, and a staircase ladder
     that locks a wrong pitch and counts 1024 texels as 978.  The profile
     names the sign, so its texture size is known; the grid is re-placed on
@@ -1730,7 +1777,7 @@ def test_a_probe_that_miscounts_is_held_to_the_profiles_sign_size(monkeypatch) -
     monkeypatch.setattr(texel_grid, "refine_pitch", skewed)
     controller = MockInputController()
     controller.emits_real_input = True  # type: ignore[misc]
-    profile = _profile()  # no download button: the sweep cannot run
+    profile = _profile_with_download() if has_download else _profile()
     profile.metadata["sign_texture_size"] = [128, 64]
     sign = ReplayingTexelSign(
         controller,
@@ -1743,6 +1790,13 @@ def test_a_probe_that_miscounts_is_held_to_the_profiles_sign_size(monkeypatch) -
         cursor_shift=(1.3, -0.7),
     )
     painter = _impatient(Painter(controller, screen_capture=sign.capture))
+    def forbidden_sweep(*_args):
+        pytest.fail("Normal startup must not run or retry the experimental export sweep")
+
+    monkeypatch.setattr(painter, "_sweep_cursor_map", forbidden_sweep)
+    monkeypatch.setattr(painter, "_check_stored_cursor_map", forbidden_sweep)
+    if has_download:
+        painter.use_export_reader(sign.export)
     _record_color_picks(painter, controller)
     plan = _dab_plan()
     assert painter.start(plan, profile, _settings(measure_dab_size=False))
@@ -1750,6 +1804,8 @@ def test_a_probe_that_miscounts_is_held_to_the_profiles_sign_size(monkeypatch) -
     assert painter.state is PainterState.COMPLETED, painter.state_reason
     grid = painter.measured_texel_grid
     assert grid is not None and (grid.columns, grid.rows) == (128, 64)
+    assert not grid.swept
+    assert painter.executed_plan is None, "Normal calibration must not crop or expand the plan"
     assert abs(grid.pitch_x - 5.02) < 0.02 and abs(grid.pitch_y - 5.01) < 0.02
     sign.capture(profile.canvas)
     expected = {(x, y) for y in (12, 30, 50) for x in (20, 25, 30, 61, 100)} | {
