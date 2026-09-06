@@ -946,6 +946,44 @@ def test_text_can_smooth_its_edges_without_smoothing_the_image() -> None:
     assert np.any((result > backdrop_array) & (result < 255))
 
 
+def test_smooth_text_downsampling_does_not_bleed_into_a_counter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Coverage averaging keeps a one-texel letter hole genuinely empty."""
+
+    resize = Image.Image.resize
+    resamplers = []
+
+    def record_resize(image, size, *args, **kwargs):
+        resamplers.append(args[0] if args else kwargs.get("resample"))
+        return resize(image, size, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "resize", record_resize)
+    backdrop = ProcessedImage(
+        Image.new("RGB", (160, 80), (0, 0, 0)),
+        np.zeros((80, 160), dtype=bool),
+        64,
+    )
+    main_window_module._apply_text_overlays(
+        backdrop, (_TextOverlayOptions("P", "", 44, (255, 255, 255), smooth=True),)
+    )
+    assert Image.Resampling.BOX in resamplers
+
+    # This is the high-resolution alpha footprint around a narrow enclosed
+    # letter counter.  A ringing filter puts non-zero alpha in the centre;
+    # BOX reduction only averages the corresponding 2x2 coverage cells.
+    overlay = np.zeros((8, 8, 4), dtype=np.uint8)
+    overlay[:, :, :3] = 255
+    overlay[:, :, 3] = 255
+    overlay[2:6, 2:6, 3] = 0
+    reduced = resize(
+        Image.fromarray(overlay, mode="RGBA"), (4, 4), Image.Resampling.BOX
+    )
+
+    alpha = np.asarray(reduced, dtype=np.uint8)[:, :, 3]
+    assert np.all(alpha[1:3, 1:3] == 0)
+
+
 def test_gradient_and_outline_round_trip_through_settings(
     window: MainWindow, tmp_path: Path, qtbot
 ) -> None:

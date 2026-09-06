@@ -665,16 +665,23 @@ def _apply_text_overlays(
 
         overlay_image = ImageQt.fromqimage(overlay_qt).convert("RGBA")
         if render_scale > 1:
+            # Text is coverage, not photographic detail.  Lanczos has a
+            # negative-lobe halo which can put a little alpha into an enclosed
+            # transparent counter (the hole in P, e, a, and similar glyphs).
+            # That alpha is later quantized into a real paint color.  BOX is
+            # the exact average coverage of the supersampled pixels: it still
+            # softens the outside edge, but never rings across a transparent
+            # gap.
             overlay_image = overlay_image.resize(
-                (width, height), Image.Resampling.LANCZOS
+                (width, height), Image.Resampling.BOX
             )
         overlay_array = np.asarray(overlay_image, dtype=np.uint8).copy()
         alpha = overlay_array[:, :, 3]
         if layer.smooth:
             # Only the glyph coverage is blended.  The already-processed image
             # is never resampled, so its hard logical cells stay untouched.
-            # Ignore only the vanishingly faint Lanczos ring, which would cost
-            # paint strokes without adding a visible edge step.
+            # Ignore only vanishingly faint coverage, which would cost paint
+            # strokes without adding a visible edge step.
             overlay_mask = alpha >= 8
         else:
             # The legacy crisp mode keeps a texel either fully lettered or
