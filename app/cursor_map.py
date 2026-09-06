@@ -36,9 +36,11 @@ LOGGER = logging.getLogger("rust_painter.cursor_map")
 
 # Pixels swept beyond each edge of the calibrated rectangle.  The rectangle
 # is hand-dragged just inside the canvas, and the game maps the cursor over
-# a slightly wider quad than it draws (live: the last two texel columns of
-# an XXL sign answered only to pixels 3-5 beyond the rectangle).
-SWEEP_MARGIN_PIXELS = 8
+# a slightly wider quad than it draws.  On the fine-pitch Ornate XXL frame,
+# the first and last reachable texels sat 12-16 pixels outside a correctly
+# drawn canvas rectangle, so a small fixed margin falsely reported them as
+# unreachable.
+SWEEP_MARGIN_PIXELS = 24
 # Lanes across the axis being swept: consecutive presses go to successive
 # lanes, so two presses on one lane are this many pixels apart along the
 # axis and cannot share a texel unless a texel is wider than that.
