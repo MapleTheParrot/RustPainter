@@ -3085,13 +3085,20 @@ class Painter:
     # A measured map is proved before it is trusted: this lattice of dabs
     # through it must all land on their texels.
     _SWEEP_CHECK_LATTICE = (24, 12)
+    # A dropped press can make one export sweep unreadable.  Give a fresh
+    # sweep one chance before refusing the job; an approximate staircase is
+    # not a safe substitute after Rust's exact export has contradicted it.
+    _SWEEP_ATTEMPTS = 2
 
     def _sweep_cursor_map_safely(self, job: _Job) -> TexelGridModel | None:
-        """Measure the cursor map from the export, or None to fall back.
+        """Measure the cursor map from the export, or None when unavailable.
 
-        Needs the download button and the Size field; a sweep that cannot
-        be read (no export, lanes that collided, a moved sign) is logged and
-        leaves the staircase probe to try.  A pause or abort passes through.
+        Without the controls needed for an export sweep, the older staircase
+        probe remains the best evidence available.  Once an exact sweep is
+        attempted, however, its failure is evidence that the current cursor
+        map cannot be trusted.  Retry once for transient dropped presses, then
+        stop before artwork instead of stretching a high-detail plan over an
+        approximate grid that Rust's own export just contradicted.
         """
 
         settings = job.settings
@@ -3105,17 +3112,36 @@ class Painter:
             or target.clear_button is None
         ):
             return None
-        try:
-            return self._sweep_cursor_map(job)
-        except (_RetryAction, _AbortRequested):
-            raise
-        except Exception as exc:
-            LOGGER.warning(
-                "The cursor map could not be swept from the export (%s); "
-                "falling back to the staircase probe",
-                exc,
-            )
-            return None
+        last_error: Exception | None = None
+        attempts = max(1, int(self._SWEEP_ATTEMPTS))
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._sweep_cursor_map(job)
+            except (_RetryAction, _AbortRequested):
+                raise
+            except Exception as exc:
+                last_error = exc
+                try:
+                    self._clear_canvas(job, quiet=True)
+                except (_RetryAction, _AbortRequested):
+                    raise
+                except Exception:
+                    LOGGER.exception("The failed cursor sweep could not be cleared")
+                if attempt < attempts:
+                    LOGGER.warning(
+                        "The exact cursor map sweep failed (%s); clearing it and "
+                        "retrying from scratch (%d of %d)",
+                        exc,
+                        attempt + 1,
+                        attempts,
+                    )
+        raise RuntimeError(
+            "The exact cursor map could not be proved from Rust's export after "
+            f"{attempts} attempts; no artwork was painted. The sign or view moved, "
+            "or this screen geometry cannot address its texels reliably. Reopen "
+            "the sign, keep the camera still, and calibrate its canvas again "
+            f"({last_error})"
+        )
 
     def _sweep_cursor_map(self, job: _Job) -> TexelGridModel:
         """Press at every pixel across the sign and read the texels it stamped.
@@ -6206,6 +6232,20 @@ class Painter:
                     still,
                     retried,
                 )
+                if native and export is not None:
+                    # This is the signature of a bad approximate cursor map,
+                    # not proof that a one-texel brush is too small.  Widening
+                    # it repaints neighbours and turns a recoverable alignment
+                    # failure into visible damage (live: 94/96 misses grew into
+                    # a 6,744-cell Size-2 repaint).  Stop the repair while the
+                    # original painting is still mostly intact.
+                    raise RuntimeError(
+                        "Touch-up stopped because the export proved that the "
+                        f"cursor map missed {still} of {retried} cells even after "
+                        "re-aiming. The brush was not widened because that would "
+                        "overwrite neighboring texels. Recalibrate the canvas and "
+                        "start a fresh job."
+                    )
             current, adopted = self._raise_one_cell_brush()
             if adopted is None:
                 LOGGER.info(

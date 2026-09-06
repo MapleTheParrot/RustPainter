@@ -4,15 +4,26 @@ from __future__ import annotations
 
 import math
 import time
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from PIL import Image
 
 from app.input_controller import InputEvent, MockInputController
 from app.models import ColorGroup, PaintPlan, ScreenRect, Stroke
-from app.painter import Painter, PainterSettings, PainterState, _only_isolated_corner_misses
+from app.cursor_map import SweepError
+from app.painter import (
+    Painter,
+    PainterSettings,
+    PainterState,
+    PaintingTarget,
+    _Job,
+    _only_isolated_corner_misses,
+)
 from app.profiles import CalibrationProfile
+from app.sign_export import SignExport
 from test_texel_grid import SimulatedSign
 
 
@@ -1306,7 +1317,10 @@ def test_the_touch_up_brush_rises_only_when_repaints_did_not_take() -> None:
     from app.painter import PainterSettings, _Job
 
     controller = MockInputController()
-    painter = Painter(controller, screen_capture=lambda rect: Image.new("RGB", (rect.width, rect.height)))
+    painter = Painter(
+        controller,
+        screen_capture=lambda rect: Image.new("RGB", (rect.width, rect.height)),
+    )
     plan = _dab_plan()
     job = _Job(plan, object(), PainterSettings(apply_brush_size=True))  # type: ignore[arg-type]
     previous = np.zeros((64, 128), dtype=bool)
@@ -1480,6 +1494,82 @@ def _profile_with_download() -> CalibrationProfile:
     profile = _profile()
     profile.download_button = ScreenRect(880, 140, 24, 24)
     return profile
+
+
+def test_a_failed_exact_cursor_sweep_retries_then_stops_before_fallback() -> None:
+    """The live Ornate Large failure must not become a staircase-painted job.
+
+    Rust's export rejected the y sweep, but the old path accepted a 322-column
+    staircase and forced it onto 320 columns.  That shifted the aim by two
+    texels and a later touch-up made the damage worse.  An available exact
+    export is authoritative: retry it for a transient drop, then refuse.
+    """
+
+    controller = MockInputController()
+    controller.emits_real_input = True  # type: ignore[misc]
+    profile = _profile_with_download()
+    target = PaintingTarget.from_profile(profile)
+    painter = Painter(controller, screen_capture=lambda rect: Image.new("RGB", (rect.width, rect.height)))
+    attempts: list[int] = []
+    clears: list[int] = []
+
+    def fail(_job: _Job):
+        attempts.append(1)
+        raise SweepError("y anchor is one texel off")
+
+    painter._sweep_cursor_map = fail  # type: ignore[method-assign]
+    painter._clear_canvas = (  # type: ignore[method-assign]
+        lambda _job, quiet=False: clears.append(1)
+    )
+    job = _Job(_dab_plan(), target, _settings())
+
+    with pytest.raises(RuntimeError, match="exact cursor map could not be proved"):
+        painter._sweep_cursor_map_safely(job)
+
+    assert len(attempts) == painter._SWEEP_ATTEMPTS == 2
+    assert len(clears) == 2
+
+
+def test_a_failed_native_export_touch_up_never_widens_the_brush() -> None:
+    """Mostly missed re-aims mean the map is bad, not that Size 1 is too small.
+
+    The observed run missed 94/96 probes, escalated to Size 2, then queued
+    6,744 cells.  Stop at the bounded probe instead of overwriting neighbours.
+    """
+
+    controller = MockInputController()
+    painter = Painter(
+        controller,
+        screen_capture=lambda rect: Image.new("RGB", (rect.width, rect.height)),
+    )
+    strokes = tuple(Stroke(x, y, x, y) for y in range(40) for x in range(40))
+    plan = PaintPlan(40, 40, (ColorGroup((20, 40, 60), strokes, 1),))
+    job = _Job(plan, object(), _settings())  # type: ignore[arg-type]
+    rows, columns = np.mgrid[0:40, 0:40]
+    mismatch = (rows % 2 == 0) & (columns % 2 == 0)
+    indices = np.zeros((40, 40), dtype=np.int32)
+    palette = ((20, 40, 60),)
+    sampled = np.zeros((40, 40, 3), dtype=np.float32)
+    export = SignExport(sampled.copy(), np.ones((40, 40), dtype=bool), "test")
+    verdict = SimpleNamespace(cells=mismatch.copy(), count=int(mismatch.sum()))
+    painter._execute_plan = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    painter._learn_cell_nudges = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    painter._measured_detail_size = 1.0
+
+    with pytest.raises(RuntimeError, match="brush was not widened"):
+        painter._touch_up_probe_batches(
+            job,
+            mismatch,
+            indices,
+            palette,
+            sampled,
+            covered=1600,
+            native=True,
+            audit_number=1,
+            read_sign=lambda _why: (verdict, sampled, export),
+        )
+
+    assert painter.measured_detail_size == pytest.approx(1.0)
 
 
 def test_the_touch_up_reads_the_export_and_re_aims_the_dabs_that_missed() -> None:
