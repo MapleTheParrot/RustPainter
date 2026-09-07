@@ -2053,3 +2053,99 @@ def test_a_shift_line_holds_each_end_a_frame_whatever_the_dab_hold_proved() -> N
     assert len(sleeps) == 2, sleeps  # press held at the start, then at the end
     assert all(hold == pytest.approx(0.07) for hold in sleeps), sleeps
     assert not controller.held_buttons and not controller.held_keys
+
+
+def _stale_export(columns: int = 128, rows: int = 64):
+    """Rust's export as the server's copy before any upload arrived: bare."""
+
+    import numpy as np
+
+    from app.sign_export import SignExport
+
+    return SignExport(
+        rgb=np.zeros((rows, columns, 3), dtype=np.float32),
+        painted=np.zeros((rows, columns), dtype=bool),
+        source="stale",
+    )
+
+
+def test_a_lagging_export_sets_the_wait_every_export_of_the_job_takes() -> None:
+    """Live (XXL, 2026-09-06 22:25): three seconds after 400 dots the export
+    showed one of them, at every hold tried, and the dab probe reading the
+    same export refused the job.  The lag probe reads the export after each
+    wait in turn until it shows the dots, and that wait is what the job's
+    exports settle for from then on."""
+
+    controller = MockInputController()
+    controller.emits_real_input = True  # type: ignore[misc]
+    profile = _profile_with_download()
+    sign = ReplayingTexelSign(
+        controller,
+        profile,
+        columns=128,
+        rows=64,
+        origin=(99.4, 100.8),
+        pitch=(5.02, 5.01),
+        cursor_shift=(1.3, -0.7),
+    )
+    reads = 0
+
+    def export():
+        nonlocal reads
+        reads += 1
+        return _stale_export() if reads == 1 else sign.export()
+
+    painter = _impatient(Painter(controller, screen_capture=sign.capture))
+    painter._DAB_PROBE_MIN_DABS = 0  # type: ignore[misc]
+    painter.use_export_reader(export)
+
+    assert painter.start(_dab_plan(), profile, _settings())
+    assert painter.wait(60.0)
+    assert painter.state is PainterState.COMPLETED, painter.state_reason
+    assert painter.measured_export_lag_seconds == pytest.approx(Painter._EXPORT_LAG_WAITS[1])
+    assert painter._export_settle_seconds() == pytest.approx(Painter._EXPORT_LAG_WAITS[1])
+    # The export went on being read once it had caught up.
+    assert reads > 2
+    assert painter.measured_detail_size == pytest.approx(1.0)
+
+
+def test_an_export_that_never_catches_up_is_left_alone_and_the_job_still_paints() -> None:
+    """The same sign when the export never shows the dots: it is not read
+    again on this job - not by the probes, not by an audit - and the painting
+    goes ahead on the screen probes, as it did before the export existed."""
+
+    controller = MockInputController()
+    controller.emits_real_input = True  # type: ignore[misc]
+    profile = _profile_with_download()
+    sign = ReplayingTexelSign(
+        controller,
+        profile,
+        columns=128,
+        rows=64,
+        origin=(99.4, 100.8),
+        pitch=(5.02, 5.01),
+        cursor_shift=(1.3, -0.7),
+    )
+    reads = 0
+
+    def export():
+        nonlocal reads
+        reads += 1
+        return _stale_export()
+
+    painter = _impatient(Painter(controller, screen_capture=sign.capture))
+    painter._DAB_PROBE_MIN_DABS = 0  # type: ignore[misc]
+    painter._DAB_PROBE_DOTS = 24  # type: ignore[misc]
+    painter.use_export_reader(export)
+
+    assert painter.start(_dab_plan(), profile, _settings(interim_audit_seconds=1.0))
+    assert painter.wait(60.0)
+    assert painter.state is PainterState.COMPLETED, painter.state_reason
+    assert painter.measured_export_lag_seconds is None
+    assert reads == len(Painter._EXPORT_LAG_WAITS)
+    assert painter.measured_detail_size == pytest.approx(1.0)  # proved on the screen
+    sign.capture(profile.canvas)
+    expected = {(x, y) for y in (12, 30, 50) for x in (20, 25, 30, 61, 100)} | {
+        (x, 40) for x in range(4, 61)
+    }
+    assert set(sign.painted) == expected

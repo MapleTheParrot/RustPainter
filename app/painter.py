@@ -750,6 +750,10 @@ class _Job:
     # Texels an interim audit has refilled, so the next audit can say how
     # many of its holes are refills that did not stick.
     refilled: Any = None
+    # Whether Rust's export can be read on this job: False once the lag
+    # probe found it never catching up with the painting (see
+    # _probe_export_lag), after which nothing on the job clicks download.
+    export_usable: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -875,6 +879,9 @@ class Painter:
         # Where each export the job reads is kept (the latest overwrites), or
         # None to delete them from the desktop as before.
         self._export_keep_directory: Path | None = None
+        # How long after the last stroke Rust's export shows it on this
+        # sign, measured by _probe_export_lag; None until measured.
+        self._measured_export_lag_seconds: float | None = None
         self._export_reader: "Callable[[], SignExport | None] | None" = None
         self._native_plan: PaintPlan | None = None
         self._last_export: SignExport | None = None
@@ -1037,6 +1044,7 @@ class Painter:
                 raise RuntimeError("Cannot replace a paint job while one is active")
             self._job = _Job(plan, target, resolved_settings, start_stroke=start_stroke)
             self._measured_press_hold_seconds = None
+            self._measured_export_lag_seconds = None
             self._measured_detail_size = None
             self._measured_dab_sweep = False
             self._native_plan = None
@@ -1114,6 +1122,7 @@ class Painter:
             self._measured_brush_size_model = None
             self._measured_texel_grid = None
             self._measured_press_hold_seconds = None
+            self._measured_export_lag_seconds = None
             self._measured_detail_size = None
             self._measured_dab_sweep = False
             self._measured_stroke_gap_seconds = None
@@ -1223,25 +1232,41 @@ class Painter:
     # long before any export.
     _EXPORT_SETTLE_SECONDS = 3.0
 
-    def _export_texture(self, job: _Job, epoch: int, *, why: str) -> SignExport | None:
+    def _export_settle_seconds(self) -> float:
+        """How long the sign is left alone before an export is clicked.
+
+        The floor that proved enough on small signs, or the longer wait the
+        lag probe measured on this sign.  Read before the upload has caught
+        up, the export shows the server's older copy and re-syncs the client
+        from it, discarding the strokes it lacked.
+        """
+
+        measured = self._measured_export_lag_seconds
+        return max(self._EXPORT_SETTLE_SECONDS, measured or 0.0)
+
+    def _export_texture(
+        self, job: _Job, epoch: int, *, why: str, settle: float | None = None
+    ) -> SignExport | None:
         """Click Rust's download button and read the texture it writes, whole.
 
         The sign's texture at its own size, whatever the plan's resolution;
         :meth:`_export_sign` adds the plan-size check.  None when the button
-        is not calibrated or no file appears after a few clicks.
+        is not calibrated, the lag probe found the export unusable on this
+        job, or no file appears after a few clicks.  ``settle`` overrides
+        how long the sign is left alone first.
         """
 
         button = job.target.download_button
-        if button is None:
+        if button is None or not job.export_usable:
             return None
         target = job.target
         park = self._park_point(target)
         point = normalized_point(button, 0.5, 0.5)
         self._move(park, epoch)
-        if self._CAPTURE_SETTLE_SECONDS > 0:  # a simulated sign has no server to sync
-            self._interruptible_sleep(
-                self._EXPORT_SETTLE_SECONDS, epoch=epoch, check_focus=True
-            )
+        if settle is None:
+            settle = self._export_settle_seconds()
+        if self._CAPTURE_SETTLE_SECONDS > 0 and settle > 0:  # a simulated sign has no server to sync
+            self._interruptible_sleep(settle, epoch=epoch, check_focus=True)
         for attempt in range(self._EXPORT_ATTEMPTS):
             self._checkpoint(epoch=epoch, check_focus=True)
             if self._export_reader is None:
@@ -1314,6 +1339,13 @@ class Painter:
 
         with self._condition:
             return self._measured_detail_size
+
+    @property
+    def measured_export_lag_seconds(self) -> float | None:
+        """Seconds after the last stroke before Rust's export shows it, if measured."""
+
+        with self._condition:
+            return self._measured_export_lag_seconds
 
     @property
     def measured_press_hold_seconds(self) -> float | None:
@@ -2378,12 +2410,14 @@ class Painter:
                 # 43 strokes of 3,210 - whole rows of the picture).  With a
                 # download button the timings are proved on hundreds of
                 # texels instead.
+                self._probe_export_lag(job)
                 self._probe_press_timing_by_export(job)
                 if self._measured_press_hold_seconds is None:
                     self._probe_press_hold(job)
                 if self._measured_stroke_gap_seconds is None:
                     self._probe_stroke_gap(job)
-                self._probe_dab_size(job)
+                if self._measured_detail_size is None:
+                    self._probe_dab_size(job)
                 self._probe_drag_rate(job)
                 job.line_tool_ok = self._probe_line_tool(job)
                 self._clear_canvas(job)
@@ -2510,6 +2544,9 @@ class Painter:
             grid.columns,
             grid.rows,
         )
+        # Not skipped: how far the export trails the painting changes with
+        # the server and the hour, and every audit of this job waits on it.
+        self._probe_export_lag(job)
         self._clear_canvas(job)
         return True
 
@@ -3647,6 +3684,152 @@ class Painter:
     # several missing texels rather than none.
     _EXPORT_TIMING_DOTS = 400
 
+    # The waits the lag probe gives Rust's export to show a batch of dots,
+    # in turn: the settle that proved enough live on small signs first, then
+    # longer, up to what a job can afford to idle before each export.
+    _EXPORT_LAG_WAITS = (3.0, 10.0, 25.0, 60.0)
+    _EXPORT_LAG_DOTS = 60
+    # The export has caught up when it shows this much of the batch.  A
+    # stale copy shows next to none of it (one dot in four hundred, live); a
+    # dropped press or a texel the smallest brush cannot land - the dab
+    # probe's business, not this one's - must not read as lag.
+    _EXPORT_LAG_COMPLETE_FRACTION = 0.9
+    # An interim audit idles the measured lag before its export; past this
+    # the audits are dropped and only the final verification waits.
+    _INTERIM_AUDIT_MAX_EXPORT_LAG_SECONDS = 60.0
+
+    def _probe_export_lag(self, job: _Job) -> None:
+        """Measure how far Rust's export trails the painting on this sign.
+
+        The download button reads the server's copy of the texture, and the
+        client uploads its painting to the server in the background.  On a
+        320x256 sign the copy was complete three seconds after the last
+        stroke; on the XXL sign the same evening it showed one dot in four
+        hundred at every hold the timing probe tried while the screen showed
+        them all, and the dab probe reading the same export then refused the
+        job for a brush that lands every texel (live, 2026-09-06 22:25 -
+        that morning the same sign's exports had answered within three
+        seconds).  Reading the export before the upload has caught up also
+        re-syncs the client from the older copy, discarding the strokes it
+        lacked, so a short wait is not merely blind but destructive.
+
+        A batch of dots goes down and the export is read after each wait in
+        turn until it shows them all; that wait is what every export of this
+        job then settles for.  An export that never shows them is not used
+        on this job: the probes read the screen, there are no interim
+        audits, and the verification reads the screen as it did before the
+        export existed.  The painting goes ahead either way.
+        """
+
+        settings = job.settings
+        grid = job.texel_grid
+        target = job.target
+        self._measured_export_lag_seconds = None
+        if (
+            target.download_button is None
+            or grid is None
+            or job.mode != "paint"
+            or not self.input.emits_real_input
+            or grid.columns < 24
+            or grid.rows < 24
+        ):
+            return
+        box = target.brush_size_box
+        dots = max(8, int(self._EXPORT_LAG_DOTS))
+        span_u = max(1, grid.columns - 8)
+        span_v = max(1, grid.rows - 8)
+        self._update_progress_state(
+            PainterState.RUNNING,
+            "Measuring how far Rust's export trails the painting",
+            phase="calibrate",
+        )
+        try:
+            for trial, wait in enumerate(self._EXPORT_LAG_WAITS):
+                epoch = self._pause_generation_value()
+                self._clear_canvas(job, quiet=True)
+                epoch = self._pause_generation_value()
+                if box is not None:
+                    self._write_brush_size(box, BRUSH_SIZE_MIN, settings, epoch)
+                self._select_color(
+                    self._SWEEP_COLOR, target, settings, epoch, apply_correction=False
+                )
+                # Fresh texels every trial, so a dot an earlier trial's
+                # export was too early for cannot be mistaken for this one's.
+                texels = sorted(
+                    {
+                        (
+                            4 + (k * span_u) // dots,
+                            4 + ((k * 37 + trial * 29 + 11) % span_v),
+                        )
+                        for k in range(dots)
+                    }
+                )
+                for u, v in texels:
+                    point = grid.aim_pixel(u, v)
+                    self._screen_stroke(point, point, settings, epoch)
+                    self._interruptible_sleep(
+                        self._stroke_gap(settings.delay_between_strokes_seconds),
+                        epoch=epoch,
+                        check_focus=True,
+                    )
+                if self._CAPTURE_SETTLE_SECONDS > 0:  # a simulated sign has no server
+                    self._interruptible_sleep(wait, epoch=epoch, check_focus=True)
+                export = self._export_texture(
+                    job, epoch, why=f"the export lag probe after {wait:.0f} s", settle=0.0
+                )
+                if export is None:
+                    job.export_usable = False
+                    LOGGER.warning(
+                        "No export could be read for the lag probe; exports are "
+                        "not used on this job"
+                    )
+                    return
+                if (export.columns, export.rows) != (grid.columns, grid.rows):
+                    job.export_usable = False
+                    LOGGER.warning(
+                        "The export is %dx%d but the sign's grid is %dx%d; exports "
+                        "are not used on this job",
+                        export.columns,
+                        export.rows,
+                        grid.columns,
+                        grid.rows,
+                    )
+                    return
+                landed = sum(1 for u, v in texels if export.painted[v, u])
+                LOGGER.info(
+                    "Export lag probe: %d of %d dots in the export %.0f s after the "
+                    "last press",
+                    landed,
+                    len(texels),
+                    wait,
+                )
+                if landed >= math.ceil(self._EXPORT_LAG_COMPLETE_FRACTION * len(texels)):
+                    self._measured_export_lag_seconds = float(wait)
+                    LOGGER.info(
+                        "Rust's export shows this sign's painting %.0f s after the "
+                        "last stroke; every export of this job waits that long",
+                        wait,
+                    )
+                    return
+        except (_RetryAction, _AbortRequested):
+            raise
+        except Exception as exc:
+            job.export_usable = False
+            LOGGER.warning(
+                "The export lag probe could not run (%s); exports are not used on "
+                "this job",
+                exc,
+            )
+            return
+        job.export_usable = False
+        LOGGER.warning(
+            "Rust's export did not show this sign's painting even %.0f s after "
+            "the last stroke, so exports are not used on this job: the probes "
+            "read the screen, there are no interim audits, and the verification "
+            "reads the screen.  The painting goes ahead.",
+            self._EXPORT_LAG_WAITS[-1],
+        )
+
     def _probe_press_timing_by_export(self, job: _Job) -> None:
         """Prove the press hold and stroke gap on this sign, texel-exactly.
 
@@ -3693,6 +3876,8 @@ class Painter:
                 epoch = self._pause_generation_value()
                 self._clear_canvas(job, quiet=True)
                 epoch = self._pause_generation_value()
+                if target.brush_size_box is not None:
+                    self._write_brush_size(target.brush_size_box, BRUSH_SIZE_MIN, settings, epoch)
                 self._select_color(self._SWEEP_COLOR, target, settings, epoch, apply_correction=False)
                 # Spread over the whole sign and never twice on one texel,
                 # so every dot is a press whose loss the export can show.
@@ -3746,6 +3931,17 @@ class Painter:
             int(round(adopted[1] * 1000)),
             int(round(fastest[0] * 1000)),
             int(round(fastest[1] * 1000)),
+        )
+        # The same batch is the dab probe's question answered: hundreds of
+        # Size-1 point presses, every one on its own texel in the export.
+        # No ladder of wider Sizes need be tried, and no further exports.
+        self._measured_detail_size = float(BRUSH_SIZE_MIN)
+        self._measured_dab_sweep = False
+        LOGGER.info(
+            "The same %d dots prove Size %s pressed at a point as this sign's "
+            "one-cell brush",
+            dots,
+            format_brush_size(BRUSH_SIZE_MIN),
         )
 
     def _measure_texel_grid(self, job: _Job) -> TexelGridModel:
@@ -5130,7 +5326,17 @@ class Painter:
             and settings.interim_audit_seconds > 0
             and target.download_button is not None
             and getattr(self.input, "emits_real_input", True)
+            and job.export_usable
         )
+        lag = self._measured_export_lag_seconds
+        if audit_enabled and lag is not None and lag > self._INTERIM_AUDIT_MAX_EXPORT_LAG_SECONDS:
+            audit_enabled = False
+            LOGGER.warning(
+                "Rust's export trails the painting by %.0f s on this sign, more "
+                "than an interim audit can idle for; the sign is checked once, "
+                "at the end",
+                lag,
+            )
         audit_layers: Any = None
         last_audit = phase_started
         painted_at_audit = 0
