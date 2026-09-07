@@ -248,8 +248,8 @@ CONFIRM_SETTLE_SECONDS = 0.45
 
 # Keystrokes into Rust's Size field are held across a frame boundary and
 # separated from the next, for the same reason.
-KEY_HOLD_SECONDS = 0.03
-KEY_GAP_SECONDS = 0.02
+KEY_HOLD_SECONDS = 0.02
+KEY_GAP_SECONDS = 0.01
 
 # Clearing the Size field from both sides of the caret, then typing a value
 # of up to six characters and Enter.
