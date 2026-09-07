@@ -1594,20 +1594,25 @@ def test_a_failed_native_export_touch_up_never_widens_the_brush() -> None:
     painter._learn_cell_nudges = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
     painter._measured_detail_size = 1.0
 
-    with pytest.raises(RuntimeError, match="brush was not widened"):
-        painter._touch_up_probe_batches(
-            job,
-            mismatch,
-            indices,
-            palette,
-            sampled,
-            covered=1600,
-            native=True,
-            audit_number=1,
-            read_sign=lambda _why: (verdict, sampled, export),
-        )
+    left, _reference = painter._touch_up_probe_batches(
+        job,
+        mismatch,
+        indices,
+        palette,
+        sampled,
+        covered=1600,
+        native=True,
+        audit_number=1,
+        read_sign=lambda _why: (verdict, sampled, export),
+    )
 
+    # The Size is not raised - a wider stamp would repaint the neighbours -
+    # and the batch's unreachable cells are set aside so the rest of the
+    # sign is still repaired, rather than the run stopping on them (live
+    # 2026-09-06: a batch of dabs in a frame-covered texel column ended a
+    # run with 1,803 repairable texels still bare).
     assert painter.measured_detail_size == pytest.approx(1.0)
+    assert int(left.sum()) < int(mismatch.sum())
 
 
 def test_the_touch_up_reads_the_export_and_re_aims_the_dabs_that_missed() -> None:
@@ -1968,3 +1973,61 @@ def test_only_a_plan_between_one_to_one_and_a_covering_stretch_is_a_mismatch() -
     # rectangle aim is used and there is nothing to compare against.
     job.texel_grid = None
     assert painter._plan_grid_mismatch(job) is None
+
+
+def test_frame_covered_edge_texels_are_left_out_of_the_plan() -> None:
+    """Live (Ornate Frame Large, 2026-09-06): the frame overlaps the texture,
+    so texel row 0 wanted the cursor at y 203.8 on a sign starting at y 207
+    and column 319 wanted x 1733.9 on one ending at x 1730.  All 576 of those
+    texels came back bare in the export, and the touch-up - handed 256 lone
+    dabs in column 319 that no aim could land - called the cursor map broken
+    and stopped with 1,803 repairable texels still bare.  Edges the cursor
+    cannot address are dropped from the plan; the reachable ones stay."""
+
+    from types import SimpleNamespace
+
+    from app.texel_grid import TexelGridModel
+
+    grid = TexelGridModel(
+        columns=320,
+        rows=256,
+        pitch_x=4.6148,
+        pitch_y=4.0120,
+        origin_x=253.97,
+        origin_y=206.32,
+        aim_pitch_x=4.6255,
+        aim_pitch_y=4.0257,
+        aim_origin_x=256.08,
+        aim_origin_y=201.74,
+    )
+    painter = Painter(MockInputController())
+    job = SimpleNamespace(
+        target=SimpleNamespace(canvas=ScreenRect(252, 207, 1479, 1029)),
+        unreachable_columns=(),
+        unreachable_rows=(),
+    )
+    painter._find_unreachable_edges(job, grid)  # type: ignore[arg-type]
+    assert job.unreachable_columns == (319,)
+    assert job.unreachable_rows == (0,)
+
+    # A sign whose every texel is addressable loses nothing.
+    roomy = TexelGridModel(
+        columns=128,
+        rows=64,
+        pitch_x=5.0,
+        pitch_y=5.0,
+        origin_x=100.0,
+        origin_y=100.0,
+        aim_pitch_x=5.0,
+        aim_pitch_y=5.0,
+        aim_origin_x=100.0,
+        aim_origin_y=100.0,
+    )
+    open_job = SimpleNamespace(
+        target=SimpleNamespace(canvas=ScreenRect(100, 100, 640, 320)),
+        unreachable_columns=(),
+        unreachable_rows=(),
+    )
+    painter._find_unreachable_edges(open_job, roomy)  # type: ignore[arg-type]
+    assert open_job.unreachable_columns == ()
+    assert open_job.unreachable_rows == ()

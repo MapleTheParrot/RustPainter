@@ -2371,8 +2371,18 @@ class Painter:
                         )
                 self._refuse_mismatched_plan(job, clear=True)
                 self._adopt_native_plan(job)
-                self._probe_press_hold(job)
-                self._probe_stroke_gap(job)
+                # Rust's export counts every dropped press; the screen
+                # probes' two dozen dots cannot tell a clean timing from one
+                # that loses a stroke in a hundred (live, 2026-09-06: 24 of
+                # 24 dots landed at 24 ms / 8 ms, and the run then dropped
+                # 43 strokes of 3,210 - whole rows of the picture).  With a
+                # download button the timings are proved on hundreds of
+                # texels instead.
+                self._probe_press_timing_by_export(job)
+                if self._measured_press_hold_seconds is None:
+                    self._probe_press_hold(job)
+                if self._measured_stroke_gap_seconds is None:
+                    self._probe_stroke_gap(job)
                 self._probe_dab_size(job)
                 self._probe_drag_rate(job)
                 job.line_tool_ok = self._probe_line_tool(job)
@@ -3389,6 +3399,7 @@ class Painter:
         grid = job.texel_grid
         if grid is None or not grid.agrees_with(job.target.canvas):
             return
+        self._find_unreachable_edges(job, grid)
         plan = job.plan
         if grid.swept:
             columns, rows = grid.columns, grid.rows
@@ -3437,6 +3448,93 @@ class Painter:
                 list(job.unreachable_columns),
                 list(job.unreachable_rows),
             )
+
+    def _find_unreachable_edges(self, job: _Job, grid: TexelGridModel) -> None:
+        """Note the edge texels whose cursor point lies off the sign.
+
+        Rust's ornate frames overlap their own texture, so the outermost
+        texel of an edge can sit under the frame: its cursor point falls
+        outside the calibrated rectangle, every click for it is clamped onto
+        the neighbour, and it stays bare whatever the brush does.  Live
+        (Ornate Frame Large, 2026-09-06): texel row 0 wanted the cursor at
+        y 203.9 on a rectangle starting at y 207, and column 319 wanted
+        x 1733.9 on one ending at x 1731.  All 576 of those texels came back
+        bare in the export, and the touch-up - handed 256 lone dabs in
+        column 319 that no aim could land - read them as a broken cursor map
+        and stopped with the rest of the sign finished.
+
+        A texel is out of reach when the whole pixel its aim rounds and
+        clamps to is nearer its neighbour's aim than its own: the stamp
+        would land next door.  An aim a fraction outside the rectangle that
+        still clamps onto its own texel is reachable, and stays in the plan.
+
+        Only whole edge columns and rows are taken, scanning inward while
+        they stay out of reach: a texel unreachable in the middle of a sign
+        is a broken map, not a frame, and is left to be noticed.  A swept
+        map reports its own unreachable texels and is left alone.
+        """
+
+        if job.unreachable_columns or job.unreachable_rows or grid.swept:
+            return
+        canvas = job.target.canvas
+        left = float(canvas.left)
+        top = float(canvas.top)
+        right = left + float(canvas.width) - 1.0
+        bottom = top + float(canvas.height) - 1.0
+
+        def aim(u: int, v: int) -> "tuple[float, float] | None":
+            try:
+                return grid.cursor_point(u + 0.5, v + 0.5)
+            except Exception:  # a map that cannot answer says nothing here
+                return None
+
+        def lands_next_door(u: int, v: int, inward: int, *, axis: int) -> bool:
+            own = aim(u, v)
+            other = aim(u + inward, v) if axis == 0 else aim(u, v + inward)
+            if own is None or other is None:
+                return False
+            # The pixel the painter would really press: rounded half-up and
+            # held inside the calibrated sign, exactly as _execute_stroke does.
+            pressed = (
+                min(max(math.floor(own[0] + 0.5), left), right)
+                if axis == 0
+                else min(max(math.floor(own[1] + 0.5), top), bottom)
+            )
+            mine = own[axis]
+            theirs = other[axis]
+            return abs(pressed - theirs) < abs(pressed - mine)
+
+        middle_row = grid.rows // 2
+        middle_column = grid.columns // 2
+        columns: list[int] = []
+        for column in range(grid.columns // 4):
+            if not lands_next_door(column, middle_row, 1, axis=0):
+                break
+            columns.append(column)
+        for column in range(grid.columns - 1, grid.columns - grid.columns // 4, -1):
+            if not lands_next_door(column, middle_row, -1, axis=0):
+                break
+            columns.append(column)
+        rows: list[int] = []
+        for row in range(grid.rows // 4):
+            if not lands_next_door(middle_column, row, 1, axis=1):
+                break
+            rows.append(row)
+        for row in range(grid.rows - 1, grid.rows - grid.rows // 4, -1):
+            if not lands_next_door(middle_column, row, -1, axis=1):
+                break
+            rows.append(row)
+        if not columns and not rows:
+            return
+        job.unreachable_columns = tuple(sorted(columns))
+        job.unreachable_rows = tuple(sorted(rows))
+        LOGGER.warning(
+            "The frame covers texel column(s) %s and row(s) %s: every pixel "
+            "that could stamp them lands on their neighbour, so they are left "
+            "out of the plan rather than clicked over the sign next door",
+            list(job.unreachable_columns) or "none",
+            list(job.unreachable_rows) or "none",
+        )
 
     # A plan a texel or two off the measured grid is laid one-to-one on it
     # (see _aiming); any wider disagreement stretches the plan to the grid.
@@ -3544,7 +3642,10 @@ class Painter:
     # Press timing candidates, fastest first, as (hold, gap) in seconds.  The
     # probe adopts the pair one step slower than the fastest clean one.
     _EXPORT_TIMING_CANDIDATES = ((0.006, 0.0), (0.012, 0.005), (0.024, 0.01), (0.04, 0.02))
-    _EXPORT_TIMING_DOTS = 100
+    # Enough dots that a press loss of one in a hundred - which is what a
+    # live 320x256 sign turned out to be doing at the floors - shows up as
+    # several missing texels rather than none.
+    _EXPORT_TIMING_DOTS = 400
 
     def _probe_press_timing_by_export(self, job: _Job) -> None:
         """Prove the press hold and stroke gap on this sign, texel-exactly.
@@ -3560,13 +3661,26 @@ class Painter:
 
         settings = job.settings
         grid = job.texel_grid
-        if not settings.measure_press_hold or grid is None or not grid.swept:
+        if (
+            not settings.measure_press_hold
+            or grid is None
+            or job.mode != "paint"
+            or job.target.download_button is None
+        ):
             return
         target = job.target
         self._measured_press_hold_seconds = None
         self._measured_stroke_gap_seconds = None
         dots = self._EXPORT_TIMING_DOTS
-        if grid.columns < dots // 2 or grid.rows < 16:
+        if grid.columns < 24 or grid.rows < 24:
+            return
+        total_strokes = sum(len(group.strokes) for group in job.plan.color_groups)
+        if total_strokes < self._PRESS_HOLD_PROBE_MIN_STROKES:
+            LOGGER.info(
+                "The plan's %d strokes are too few for the export timing probe "
+                "to pay for its exports; keeping the frame floors",
+                total_strokes,
+            )
             return
         self._update_progress_state(
             PainterState.RUNNING,
@@ -3580,13 +3694,19 @@ class Painter:
                 self._clear_canvas(job, quiet=True)
                 epoch = self._pause_generation_value()
                 self._select_color(self._SWEEP_COLOR, target, settings, epoch, apply_correction=False)
-                texels = [
-                    (
-                        4 + (k * (grid.columns - 8)) // dots,
-                        4 + ((k * 37 + batch * 17) % max(1, grid.rows - 8)),
-                    )
-                    for k in range(dots)
-                ]
+                # Spread over the whole sign and never twice on one texel,
+                # so every dot is a press whose loss the export can show.
+                span_u = max(1, grid.columns - 8)
+                span_v = max(1, grid.rows - 8)
+                texels = sorted(
+                    {
+                        (
+                            4 + (k * span_u) // dots,
+                            4 + ((k * 37 + batch * 17) % span_v),
+                        )
+                        for k in range(dots)
+                    }
+                )
                 for u, v in texels:
                     point = grid.aim_pixel(u, v)
                     self._screen_stroke(point, point, settings, epoch, hold_seconds=hold)
@@ -3599,11 +3719,11 @@ class Painter:
                 LOGGER.info(
                     "Press timing probe: %d of %d dabs landed at a %d ms hold, %d ms gap",
                     landed,
-                    dots,
+                    len(texels),
                     int(round(hold * 1000)),
                     int(round(gap * 1000)),
                 )
-                if landed == dots:
+                if landed == len(texels):
                     clean.append((hold, gap))
                     break
         except (_RetryAction, _AbortRequested):
@@ -6491,19 +6611,26 @@ class Painter:
                     retried,
                 )
                 if native and export is not None:
-                    # This is the signature of a bad approximate cursor map,
-                    # not proof that a one-texel brush is too small.  Widening
-                    # it repaints neighbours and turns a recoverable alignment
-                    # failure into visible damage (live: 94/96 misses grew into
-                    # a 6,744-cell Size-2 repaint).  Stop the repair while the
-                    # original painting is still mostly intact.
-                    raise RuntimeError(
-                        "Touch-up stopped because the export proved that the "
-                        f"cursor map missed {still} of {retried} cells even after "
-                        "re-aiming. The brush was not widened because that would "
-                        "overwrite neighboring texels. Recalibrate the canvas and "
-                        "start a fresh job."
+                    # Cells no whole-pixel aim reaches.  Widening the stamp
+                    # would repaint their neighbours and turn a handful of
+                    # holes into visible damage (live: 94 of 96 misses grew
+                    # into a 6,744-cell Size-2 repaint), so the Size stays
+                    # where it is and these cells are set aside.  The pass
+                    # goes on: this batch is a sample, and the rest of the
+                    # sign is usually ordinary work the stamp lands (live,
+                    # 2026-09-06: a batch of dabs in a frame-covered texel
+                    # column aborted a run that had 1,803 repairable texels
+                    # left in it).  What is still bare at the end is
+                    # reported by the final verification.
+                    LOGGER.warning(
+                        "Touch-up batch %d: %d of %d cells are out of the "
+                        "stamp's reach even re-aimed; leaving them and "
+                        "repairing the rest of the sign",
+                        batch_number,
+                        still,
+                        retried,
                     )
+                    return mismatch & ~batch_mask, sampled
             current, adopted = self._raise_one_cell_brush()
             if adopted is None:
                 LOGGER.info(
