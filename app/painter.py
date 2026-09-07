@@ -889,6 +889,9 @@ class Painter:
         # Per-cell aim corrections in screen pixels, learned by the touch-up
         # from where a cell's dab actually landed.  Cleared per job.
         self._cell_nudges: dict[tuple[int, int], tuple[int, int]] = {}
+        # Where Rust's "LINE TOOL ACTIVE" badge covers the sign while Shift
+        # is held, if it does on this framing (see _locate_line_tool_badge).
+        self._line_tool_badge: ScreenRect | None = None
         self._last_progress_emit = 0.0
         # Per-stroke overhead learned from earlier runs on this machine; the
         # work schedule prices every stroke with it, so the first time-left
@@ -1052,6 +1055,7 @@ class Painter:
             self._measured_drag_rate = None
             self._measured_bare_color = None
             self._cell_nudges = {}
+            self._line_tool_badge = None
             self._abort_requested = False
             self._abort_event.clear()
             self._pause_event.clear()
@@ -1129,6 +1133,7 @@ class Painter:
             self._measured_drag_rate = None
             self._measured_bare_color = None
             self._cell_nudges = {}
+            self._line_tool_badge = None
             self._abort_requested = False
             self._abort_event.clear()
             self._pause_event.clear()
@@ -4825,6 +4830,8 @@ class Painter:
             )
 
         try:
+            self._line_tool_badge = self._locate_line_tool_badge(canvas, epoch)
+            row = self._line_probe_row(grid, row, first, last)
             before = self._capture_parked(canvas, park, epoch)
             color = self._probe_color_against(
                 before, [center(k, row) for k in range(first, last + 1)]
@@ -4884,6 +4891,133 @@ class Painter:
             else "long runs stay drags",
         )
         return ok
+
+    # Rust shows a "LINE TOOL ACTIVE" badge at the top of its painting UI
+    # for as long as Shift is held.  The badge is anchored to the screen,
+    # not the cursor, and a press or release made under it goes to the
+    # badge rather than the sign; a sign framed large enough puts it over
+    # the top rows of the canvas (live, 2026-09-07).  The box it is seen in
+    # is padded by this many pixels each way.
+    _LINE_TOOL_BADGE_PAD_PIXELS = 6
+
+    def _locate_line_tool_badge(
+        self, canvas: ScreenRect, epoch: int
+    ) -> ScreenRect | None:
+        """Where the Shift-held badge covers the sign, or None if it does not.
+
+        Two captures of the sign with the cursor resting on the same spot
+        of it, one with Shift up and one with it held and nothing pressed:
+        everything that differs is the badge.  Its bounding box, padded, is
+        the region no Shift line may start, end, or cross - those runs are
+        dragged instead, and a drag never holds Shift.  A diff covering
+        most of the sign is not a badge but something else changing, and is
+        ignored so the line tool's own proof stays the judge.
+        """
+
+        hover = (
+            int(round(canvas.left + canvas.width / 2.0)),
+            int(round(canvas.bottom - 3)),
+        )
+        settle = self._CAPTURE_SETTLE_SECONDS if self.input.emits_real_input else 0.0
+        self._move(hover, epoch)
+        if settle:
+            self._interruptible_sleep(settle, epoch=epoch, check_focus=True)
+        self._checkpoint(epoch=epoch, check_focus=True)
+        before = self._screen_capture(canvas)
+        self.input.key_down(self._LINE_TOOL_KEY)
+        try:
+            if settle:
+                self._interruptible_sleep(settle, epoch=epoch, check_focus=True)
+            self._checkpoint(epoch=epoch, check_focus=True)
+            after = self._screen_capture(canvas)
+        finally:
+            self.input.key_up(self._LINE_TOOL_KEY)
+        import numpy as np
+
+        mask = stamp_diff(before, after) >= self._LINE_PROBE_DIFF_FLOOR
+        rows = np.flatnonzero(mask.any(axis=1))
+        columns = np.flatnonzero(mask.any(axis=0))
+        if not rows.size or not columns.size:
+            LOGGER.info(
+                "Holding Shift changes nothing on the sign; no line-tool badge to avoid"
+            )
+            return None
+        top, bottom = int(rows[0]), int(rows[-1])
+        left, right = int(columns[0]), int(columns[-1])
+        if (bottom - top + 1) * (right - left + 1) > 0.5 * canvas.width * canvas.height:
+            LOGGER.warning(
+                "Holding Shift changed %dx%d pixels of the sign - not a badge; "
+                "Shift lines are not kept out of it",
+                right - left + 1,
+                bottom - top + 1,
+            )
+            return None
+        pad = self._LINE_TOOL_BADGE_PAD_PIXELS
+        badge = ScreenRect(
+            canvas.left + left - pad,
+            canvas.top + top - pad,
+            right - left + 1 + 2 * pad,
+            bottom - top + 1 + 2 * pad,
+        )
+        LOGGER.info(
+            "The line-tool badge covers the sign at left=%d top=%d width=%d "
+            "height=%d; runs touching it will be dragged instead",
+            badge.left,
+            badge.top,
+            badge.width,
+            badge.height,
+        )
+        return badge
+
+    def _line_probe_row(
+        self, grid: TexelGridModel, row: int, first: int, last: int
+    ) -> int:
+        """The middle row, or the nearest one whose probe line clears the badge."""
+
+        for offset in range(0, grid.rows):
+            for candidate in (row - offset, row + offset):
+                if not 0 <= candidate < grid.rows:
+                    continue
+                x0, y0 = grid.cursor_point(first + 0.5, candidate + 0.5)
+                x1, y1 = grid.cursor_point(last + 0.5, candidate + 0.5)
+                y = math.floor((y0 + y1) / 2.0 + 0.5)
+                if not self._crosses_line_tool_badge(
+                    (math.floor(x0 + 0.5), y), (math.floor(x1 + 0.5), y)
+                ):
+                    return candidate
+        return row
+
+    def _crosses_line_tool_badge(
+        self, start: tuple[int, int], end: tuple[int, int]
+    ) -> bool:
+        """Whether a stroke's segment starts, ends, or passes inside the badge."""
+
+        badge = self._line_tool_badge
+        if badge is None:
+            return False
+        # Liang-Barsky: the segment meets the box if its parameter range
+        # survives clipping against all four edges.
+        dx = end[0] - start[0]
+        dy = end[1] - start[1]
+        t0, t1 = 0.0, 1.0
+        for p, q in (
+            (-dx, start[0] - badge.left),
+            (dx, badge.right - 1 - start[0]),
+            (-dy, start[1] - badge.top),
+            (dy, badge.bottom - 1 - start[1]),
+        ):
+            if p == 0:
+                if q < 0:
+                    return False
+                continue
+            t = q / p
+            if p < 0:
+                t0 = max(t0, t)
+            else:
+                t1 = min(t1, t)
+            if t0 > t1:
+                return False
+        return True
 
     def _probe_sizes(
         self,
@@ -7276,8 +7410,17 @@ class Painter:
             # threshold is actually 32 texels, not 33.
             >= (self._SHIFT_LINE_MIN_TEXELS - 1.0) * texel_pitch
         ):
-            self._line_stroke(start_int, end_int, settings, epoch)
-            return
+            if self._crosses_line_tool_badge(start_int, end_int):
+                # Shift would raise the badge over this run's own path and
+                # swallow an end of it; the drag below never holds Shift.
+                LOGGER.debug(
+                    "Run %s-%s touches the line-tool badge; dragging it",
+                    start_int,
+                    end_int,
+                )
+            else:
+                self._line_stroke(start_int, end_int, settings, epoch)
+                return
         self._checkpoint(epoch=epoch, check_focus=True)
         self._move(start_int, epoch)
         self._checkpoint(epoch=epoch, check_focus=True)

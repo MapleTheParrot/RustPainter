@@ -91,11 +91,16 @@ class ReplayingTexelSign(SimulatedSign):
         min_gap_seconds: float = 0.0,
         max_drag_texels_per_second: float = float("inf"),
         crossing_drags: bool = False,
+        line_tool_badge: ScreenRect | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.controller = controller
         self.profile = profile
+        # The game's "LINE TOOL ACTIVE" badge: drawn over this screen box
+        # in every capture taken while Shift is held, and a press or release
+        # made inside it goes to the badge, not the sign.
+        self.line_tool_badge = line_tool_badge
         # Drags paint the texel centres their segment crosses (the game's
         # measured behaviour), whatever the jump; the release is excluded.
         self.crossing_drags = crossing_drags
@@ -309,6 +314,9 @@ class ReplayingTexelSign(SimulatedSign):
                     if not self.faithful_colors:
                         color_index += 1
                         color = self.PALETTE[color_index % len(self.PALETTE)]
+                elif self._under_badge(position, shift_down):
+                    # The badge took the press; nothing reaches the sign.
+                    down = False
                 elif self._on_texture(*position):
                     landed = self._texel_at(position[0], position[1])
                     if self.shift_lines and shift_down:
@@ -331,7 +339,9 @@ class ReplayingTexelSign(SimulatedSign):
                     last_up_time = times[index]
                 down = False
                 if line_from is not None:
-                    if self.shift_lines and shift_down and self._on_texture(*position):
+                    if self._under_badge(position, shift_down):
+                        pass  # the badge took the release: no line is drawn
+                    elif self.shift_lines and shift_down and self._on_texture(*position):
                         # The game draws the straight run itself, texel to
                         # texel from the press to the release, however far
                         # the cursor jumped.
@@ -372,6 +382,10 @@ class ReplayingTexelSign(SimulatedSign):
             painted[r, c] = True
         return SignExport(rgb=rgb, painted=painted, source="simulated")
 
+    def _under_badge(self, position: tuple[int, int], shift_down: bool) -> bool:
+        badge = self.line_tool_badge
+        return badge is not None and shift_down and badge.contains(*position)
+
     def capture(self, rect) -> Image.Image:
         canvas = self.canvas
         margin_rect = (
@@ -382,7 +396,20 @@ class ReplayingTexelSign(SimulatedSign):
         if (rect.left, rect.top) != (canvas.left, canvas.top) and not margin_rect:
             return Image.new("RGB", (rect.width, rect.height), (21, 21, 12))
         self._replay()
-        return super().capture(rect)
+        image = super().capture(rect)
+        badge = self.line_tool_badge
+        if badge is not None and "SHIFT" in self.controller.held_keys:
+            # A dark pill with pale lettering, wherever it overlaps the capture.
+            left = max(0, badge.left - rect.left)
+            top = max(0, badge.top - rect.top)
+            right = min(rect.width, badge.right - rect.left)
+            bottom = min(rect.height, badge.bottom - rect.top)
+            if right > left and bottom > top:
+                pixels = np.asarray(image).copy()
+                pixels[top:bottom, left:right] = (52, 52, 52)
+                pixels[top + 4 : bottom - 4 : 3, left + 6 : right - 6] = (230, 230, 230)
+                image = Image.fromarray(pixels, "RGB")
+        return image
 
 
 def _impatient(painter: Painter) -> Painter:
@@ -811,6 +838,63 @@ def test_a_32_texel_shift_line_meets_the_documented_threshold() -> None:
     )
 
 
+def test_runs_under_the_line_tool_badge_are_dragged_not_shift_lined() -> None:
+    """Live (2026-09-07): Rust's "LINE TOOL ACTIVE" badge sits at the top of
+    the painting UI while Shift is held, and on a sign framed large it lies
+    over the top rows of the canvas, where it swallows the press or release
+    of any line made under it.  The job finds the badge with one Shift-held
+    capture, and every run that would start, end, or pass inside it is
+    dragged instead; the rest of the sign keeps its Shift lines."""
+
+    controller = MockInputController()
+    controller.emits_real_input = True  # type: ignore[misc]
+    profile = _profile()
+    assert profile.canvas is not None
+    # Top-centre of the canvas, like the game's: over the first two texel rows.
+    badge = ScreenRect(profile.canvas.left + 220, profile.canvas.top - 10, 200, 20)
+    sign = ReplayingTexelSign(
+        controller,
+        profile,
+        shift_lines=True,
+        line_tool_badge=badge,
+        columns=128,
+        rows=64,
+        origin=(99.4, 100.8),
+        pitch=(5.02, 5.01),
+        cursor_shift=(1.3, -0.7),
+    )
+    painter = _impatient(Painter(controller, screen_capture=sign.capture))
+    plan = PaintPlan(
+        128,
+        64,
+        (
+            ColorGroup(
+                (40, 80, 160),
+                (Stroke(4, 0, 123, 0), Stroke(4, 1, 123, 1), Stroke(4, 30, 123, 30)),
+                1,
+            ),
+        ),
+    )
+
+    assert painter.start(plan, profile, _settings())
+    assert painter.wait(30.0)
+    assert painter.state is PainterState.COMPLETED, painter.state_reason
+
+    found = painter._line_tool_badge
+    assert found is not None
+    # Only the part over the sign can be seen, and that part is covered.
+    assert found.top <= max(badge.top, profile.canvas.top) and found.bottom >= badge.bottom
+    assert found.left <= badge.left and found.right >= badge.right
+    sign.capture(profile.canvas)  # replay to the end of the job
+    expected = {(x, y) for x in range(4, 124) for y in (0, 1, 30)}
+    assert set(sign.painted) == expected
+    # One line proved the tool and the clear row drew one; the two rows
+    # under the badge were dragged whole.
+    assert sign.shift_lines_drawn == 2
+    assert not controller.held_buttons
+    assert not controller.held_keys
+
+
 def test_a_sign_without_the_line_mechanic_keeps_painting_drags() -> None:
     """A Shift-held jump that paints only its two ends fails the probe, so
     every run is dragged exactly as before and Shift is never held again."""
@@ -846,7 +930,8 @@ def test_a_sign_without_the_line_mechanic_keeps_painting_drags() -> None:
         for event in controller.events
         if event.kind == "key_down" and event.value == "SHIFT"
     ]
-    assert len(holds) == 1  # the probe's one refused stroke
+    # Once to look for the badge, once for the probe's refused stroke.
+    assert len(holds) == 2
     assert not controller.held_keys
 
 
