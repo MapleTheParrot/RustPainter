@@ -732,12 +732,11 @@ def test_long_straight_runs_go_down_as_shift_lines_when_the_probe_proves_them() 
     assert not controller.held_keys
 
 
-def test_multi_cell_bands_stay_dense_drags_when_shift_lines_are_proven() -> None:
-    """A Size-1 Shift probe must not authorize broad optimized bands.
-
-    Some Rust sign painters draw a Shift line at the detail width even after
-    accepting a wider Size.  Painting three-row bands that way leaves the
-    horizontal pinstripes the plan already considers covered.
+def test_a_band_on_a_measured_grid_goes_down_as_one_texel_rows() -> None:
+    """Live (XXL, 2026-09-06): Size-3 bands left a half-transparent rim the
+    export counted as unpainted, and every interim audit refilled tens of
+    thousands of texels.  On a measured grid a band is three one-texel rows,
+    each a Shift line when the tool is proven, and nothing is left to refill.
     """
 
     controller = MockInputController()
@@ -772,13 +771,13 @@ def test_multi_cell_bands_stay_dense_drags_when_shift_lines_are_proven() -> None
     assert painter.state is PainterState.COMPLETED, painter.state_reason
 
     sign.capture(profile.canvas)
-    # With no one-cell run to prove, neither the calibration probe nor the
-    # artwork uses Shift. The broad run is an ordinary held drag.
-    assert sign.shift_lines_drawn == 0
-    assert not any(
-        event.kind == "key_down" and event.value == "SHIFT"
-        for event in controller.events
-    )
+    executed = painter.executed_plan
+    assert executed is not None
+    assert all(group.brush_diameter == 1 for group in executed.color_groups)
+    assert executed.stroke_count == 3
+    assert set(sign.painted) == {(x, y) for x in range(4, 124) for y in (29, 30, 31)}
+    # One line proved the tool; each of the three rows drew one.
+    assert sign.shift_lines_drawn == 4
     assert not controller.held_buttons
     assert not controller.held_keys
 
@@ -1143,6 +1142,47 @@ def test_the_dab_probe_raises_the_one_cell_brush_until_lone_dabs_land() -> None:
         (x, 40) for x in range(4, 61)
     }
     assert set(sign.painted) == expected
+
+
+def test_the_dab_probe_reads_the_export_when_the_sign_has_one() -> None:
+    """Live: the screen read the proven one-texel point press as 93 of 96
+    and chose a sweep spilling into three neighbours per dab.  With a
+    download button the dots are read from Rust's texel-exact export - here
+    the dead columns show in it, so the Size still steps up until they land.
+    """
+
+    controller = MockInputController()
+    controller.emits_real_input = True  # type: ignore[misc]
+    profile = _profile_with_download()
+    sign = ReplayingTexelSign(
+        controller,
+        profile,
+        dead_columns=frozenset({20, 25, 30}),
+        columns=128,
+        rows=64,
+        origin=(99.4, 100.8),
+        pitch=(5.02, 5.01),
+        cursor_shift=(1.3, -0.7),
+    )
+    exports = 0
+
+    def export():
+        nonlocal exports
+        exports += 1
+        return sign.export()
+
+    painter = _impatient(Painter(controller, screen_capture=sign.capture))
+    painter._DAB_PROBE_MIN_DABS = 0  # type: ignore[misc]
+    painter._DAB_PROBE_DOTS = 24  # type: ignore[misc]
+    painter.use_export_reader(export)
+
+    assert painter.start(_dab_plan(), profile, _settings())
+    assert painter.wait(60.0)
+    assert painter.state is PainterState.COMPLETED, painter.state_reason
+    assert painter.measured_detail_size == pytest.approx(1.5)
+    # A baseline and one export per Size tried (1.0 point, 1.0 sweep, 1.25
+    # point, 1.25 sweep, 1.5 point), then the audits and touch-up's own.
+    assert exports >= 6
 
 
 def test_the_dab_probe_keeps_the_smallest_brush_when_every_dab_lands() -> None:

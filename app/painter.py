@@ -7,6 +7,7 @@ import ctypes
 import logging
 import math
 import os
+from pathlib import Path
 import threading
 import time
 from collections import deque
@@ -746,6 +747,9 @@ class _Job:
     # They are omitted from the native plan rather than aimed at a neighbour.
     unreachable_columns: tuple[int, ...] = ()
     unreachable_rows: tuple[int, ...] = ()
+    # Texels an interim audit has refilled, so the next audit can say how
+    # many of its holes are refills that did not stick.
+    refilled: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -868,6 +872,9 @@ class Painter:
         # How the sign's texture is read back after the download button is
         # clicked: the desktop watcher by default, a simulated sign in tests.
         self._export_watcher = ExportWatcher()
+        # Where each export the job reads is kept (the latest overwrites), or
+        # None to delete them from the desktop as before.
+        self._export_keep_directory: Path | None = None
         self._export_reader: "Callable[[], SignExport | None] | None" = None
         self._native_plan: PaintPlan | None = None
         self._last_export: SignExport | None = None
@@ -1151,6 +1158,16 @@ class Painter:
         with self._condition:
             return self._last_export
 
+    def keep_exports_in(self, directory: "Path | str | None") -> None:
+        """Keep the latest export the job read as ``sign_export.png`` in ``directory``.
+
+        The export is the texel-exact record of what the sign held when an
+        audit ran; beside the run's log it says what the audit saw.
+        """
+
+        with self._condition:
+            self._export_keep_directory = None if directory is None else Path(directory)
+
     def use_export_reader(self, reader: "Callable[[], SignExport | None] | None") -> None:
         """Read the sign's texture through ``reader`` after each download click.
 
@@ -1249,7 +1266,9 @@ class Painter:
                 export = self._export_reader()
             else:
                 export = self._export_watcher.collect(
-                    sleep=lambda s: self._interruptible_sleep(s, epoch=epoch, check_focus=True)
+                    sleep=lambda s: self._interruptible_sleep(s, epoch=epoch, check_focus=True),
+                    keep_copy_in=self._export_keep_directory,
+                    keep_name="sign_export.png",
                 )
             if export is not None:
                 job.export_size = (export.columns, export.rows)
@@ -1712,6 +1731,7 @@ class Painter:
                 # without stamping anything, so this is its first chance to
                 # find that the plan was made for a differently sized sign.
                 self._refuse_mismatched_plan(job, clear=False)
+                self._adopt_native_plan(job)
                 self._update_progress_state(
                     PainterState.RUNNING, "Painting", phase="paint"
                 )
@@ -2350,6 +2370,7 @@ class Painter:
                             stored.rows,
                         )
                 self._refuse_mismatched_plan(job, clear=True)
+                self._adopt_native_plan(job)
                 self._probe_press_hold(job)
                 self._probe_stroke_gap(job)
                 self._probe_dab_size(job)
@@ -2472,6 +2493,7 @@ class Painter:
         self._measured_drag_rate = target.cached_drag_rate
         self._measured_detail_size = target.cached_detail_size
         self._measured_dab_sweep = target.cached_dab_sweep
+        self._adopt_native_plan(job)
         self._validate_brush_reach(job.plan, target, settings, model)
         LOGGER.info(
             "Saved brush and %dx%d texel grid match the visible sign; skipping full probes",
@@ -3350,18 +3372,38 @@ class Painter:
     def _adopt_native_plan(self, job: _Job) -> None:
         """Execute the job's plan as one Size-1 stroke per texel row.
 
-        A fresh job only: a resumed job's place is counted in its own
-        plan's strokes, so its plan is left as it was.
+        Any plan laid one-to-one on a measured grid goes down as texel rows
+        with the one-texel brush.  Every wider brush has a soft rim whose
+        partial coverage the export counts as unpainted: live on the XXL
+        sign, Size-3 bands left 30-47 thousand such texels for each interim
+        audit to refill, a quarter of the run's strokes, and the refills
+        themselves did not all stick.  A swept map lays the plan out on the
+        grid's own count; a staircase-measured grid keeps the plan's, which
+        the aim maps one-to-one when the two are within a texel or two.  A
+        coarser plan (a lower preset) is stretched and keeps its bands.
+
+        Idempotent, so every path to the artwork calls it; a resumed job's
+        place is remapped from its plan's strokes to the rows.
         """
 
         grid = job.texel_grid
-        if grid is None or not grid.swept:
+        if grid is None or not grid.agrees_with(job.target.canvas):
+            return
+        plan = job.plan
+        if grid.swept:
+            columns, rows = grid.columns, grid.rows
+        elif (
+            abs(plan.width - grid.columns) <= self._PLAN_GRID_SLOP_TEXELS
+            and abs(plan.height - grid.rows) <= self._PLAN_GRID_SLOP_TEXELS
+        ):
+            columns, rows = plan.width, plan.height
+        else:
             return
         blocked = bool(job.unreachable_columns or job.unreachable_rows)
-        if is_native(job.plan, grid.columns, grid.rows) and not blocked:
+        if is_native(plan, columns, rows) and (not blocked or job.stroke_origins is not None):
             return
-        before = job.plan
-        native = nativize_plan(before, grid.columns, grid.rows)
+        before = plan
+        native = nativize_plan(before, columns, rows)
         origins = stroke_index_map(before, native)
         if blocked:
             native, retained = omit_unreachable_texels(
@@ -3385,8 +3427,8 @@ class Painter:
             before.width,
             before.height,
             before.stroke_count,
-            grid.columns,
-            grid.rows,
+            columns,
+            rows,
             job.plan.stroke_count,
         )
         if blocked:
@@ -4258,9 +4300,25 @@ class Painter:
             for size in self._DAB_PROBE_SIZES
             for sweep in (False, True)
         ]
+        import numpy as np
+
         try:
             epoch = self._pause_generation_value()
             before = self._capture_parked(canvas, park, epoch)
+            # Rust's export is texel-exact where a capture under two screen
+            # pixels per texel is not: live, the capture read the proven
+            # one-texel point press as 93 of 96 landed with two spills
+            # each, and chose a sweep that spilt into three neighbours per
+            # dab.  With a download button the dots are read from the
+            # export; the capture stays as the fallback.
+            painted_before: Any = None
+            if target.download_button is not None:
+                baseline = self._export_texture(job, epoch, why="the dab probe's baseline")
+                if baseline is not None and (baseline.columns, baseline.rows) == (
+                    grid.columns,
+                    grid.rows,
+                ):
+                    painted_before = np.asarray(baseline.painted, dtype=bool).copy()
             for batch, (size, sweep) in enumerate(trials):
                 epoch = self._pause_generation_value()
                 texels = batch_texels(batch)
@@ -4301,28 +4359,62 @@ class Painter:
                         check_focus=True,
                     )
                 after = self._capture_parked(canvas, park, epoch)
-                diff = stamp_diff(before, after)
-                before = after
+                export = None
+                if painted_before is not None:
+                    export = self._export_texture(job, epoch, why=f"dab probe batch {batch + 1}")
+                    if export is not None and (export.columns, export.rows) != (
+                        grid.columns,
+                        grid.rows,
+                    ):
+                        export = None
                 hits = 0
                 spills = 0
-                for u, v in texels:
-                    own = changed(diff, u, v)
-                    around = [changed(diff, u - 1, v), changed(diff, u + 1, v), changed(diff, u, v - 1), changed(diff, u, v + 1)]
-                    peak = max([own] + around)
-                    if own >= self._LINE_PROBE_DIFF_FLOOR and own >= 0.5 * peak:
-                        hits += 1
-                        spills += sum(
-                            1 for value in around if value >= self._LINE_PROBE_DIFF_FLOOR and value >= 0.6 * own
-                        )
-                misses = dots - hits
+                if export is not None:
+                    painted_now = np.asarray(export.painted, dtype=bool)
+                    fresh = painted_now & ~painted_before
+                    judged = 0
+                    for u, v in texels:
+                        if painted_before[v, u]:
+                            # On an earlier mark: a hit there is invisible.
+                            continue
+                        judged += 1
+                        if fresh[v, u]:
+                            hits += 1
+                            spills += sum(
+                                1
+                                for nu, nv in ((u - 1, v), (u + 1, v), (u, v - 1), (u, v + 1))
+                                if 0 <= nu < grid.columns
+                                and 0 <= nv < grid.rows
+                                and fresh[nv, nu]
+                            )
+                    misses = judged - hits
+                    counted = judged
+                    painted_before = painted_now.copy()
+                    read = "the export"
+                else:
+                    diff = stamp_diff(before, after)
+                    for u, v in texels:
+                        own = changed(diff, u, v)
+                        around = [changed(diff, u - 1, v), changed(diff, u + 1, v), changed(diff, u, v - 1), changed(diff, u, v + 1)]
+                        peak = max([own] + around)
+                        if own >= self._LINE_PROBE_DIFF_FLOOR and own >= 0.5 * peak:
+                            hits += 1
+                            spills += sum(
+                                1 for value in around if value >= self._LINE_PROBE_DIFF_FLOOR and value >= 0.6 * own
+                            )
+                    misses = dots - hits
+                    counted = dots
+                    read = "the screen"
+                before = after
                 LOGGER.info(
                     "Dab probe: %d of %d lone dabs landed at Size %s %s, spilling "
-                    "into %.2f neighbours each",
+                    "into %.2f neighbours each (read from %s)",
                     hits,
-                    dots,
+                    counted,
                     format_brush_size(size),
                     "swept across the texel" if sweep else "pressed at a point",
                     spills / max(1, hits),
+                    read,
                 )
                 if misses <= self._DAB_PROBE_MAX_MISSES:
                     chosen = (float(size), sweep)
@@ -4938,6 +5030,7 @@ class Painter:
                         audit_indices,
                         audit_palette,
                         self._final_group_map(plan),
+                        self._final_run_length_map(plan),
                     )
                 if self._interim_audit(job, color_index - 1, audit_layers):
                     # The repaint selected its own colors and Size; what the
@@ -5777,6 +5870,31 @@ class Painter:
                 ] = number
         return final
 
+    @staticmethod
+    def _final_run_length_map(plan: PaintPlan) -> Any:
+        """How long a run, in cells, gives each cell its final color; 0 where none.
+
+        The audit sorts its holes by it: a hole under a lone dab is a
+        dropped press, under a drag a skipped texel, under a Shift line the
+        game not filling the span.  Each has a different fix.
+        """
+
+        import numpy as np
+
+        length = np.zeros((plan.height, plan.width), dtype=np.int32)
+        for group in plan.color_groups:
+            radius = (max(1, group.brush_diameter) - 1) // 2
+            for stroke in group.strokes:
+                x0 = min(stroke.start_x, stroke.end_x)
+                x1 = max(stroke.start_x, stroke.end_x)
+                y0 = min(stroke.start_y, stroke.end_y)
+                y1 = max(stroke.start_y, stroke.end_y)
+                length[
+                    max(0, y0 - radius) : min(plan.height, y1 + radius + 1),
+                    max(0, x0) : min(plan.width, x1 + 1),
+                ] = max(1, int(stroke.pixel_count))
+        return length
+
     def _interim_audit(self, job: _Job, groups_done: int, layers: Any) -> bool:
         """Read the export mid-paint and refill the holes in what is final.
 
@@ -5797,7 +5915,7 @@ class Painter:
 
         from .verification import touch_up_plan
 
-        indices, palette, final_group = layers
+        indices, palette, final_group, run_length = layers
         started = self._active_elapsed()
         try:
             self._update_progress_state(
@@ -5821,12 +5939,29 @@ class Painter:
                     groups_done,
                 )
                 return False
+            lengths = run_length[miss]
+            lone = int((lengths == 1).sum())
+            lines = int((lengths >= self._SHIFT_LINE_MIN_TEXELS).sum())
+            again = 0
+            if job is not None:
+                if job.refilled is not None:
+                    again = int((miss & job.refilled).sum())
+                    job.refilled = job.refilled | miss
+                else:
+                    job.refilled = miss.copy()
             repaint = touch_up_plan(miss, indices, palette)
             LOGGER.info(
-                "Interim audit after %d colors: refilling %d missed cells in "
-                "%d strokes while the paint is fresh",
+                "Interim audit after %d colors: %d missed cells - %d under lone "
+                "dabs, %d under drags, %d under runs of %d+ texels, %d refilled "
+                "by an earlier audit and bare again; refilling in %d strokes "
+                "while the paint is fresh",
                 groups_done,
                 count,
+                lone,
+                count - lone - lines,
+                lines,
+                int(self._SHIFT_LINE_MIN_TEXELS),
+                again,
                 repaint.stroke_count,
             )
             self._update_progress_state(

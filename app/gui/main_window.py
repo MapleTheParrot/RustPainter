@@ -4285,9 +4285,31 @@ class MainWindow(QMainWindow):
                 # stays capped at one unspaced cell, so multi-cell bands would
                 # leave unpainted rows; keep those plans single-cell.
                 and self.pixel_spacing_spin.value() <= 1.0
+                # At the sign's own resolution every wider brush leaves a
+                # half-transparent rim the export counts as unpainted (live:
+                # tens of thousands of refills per audit behind Size-3
+                # bands).  The painter lays such a plan out as one-texel
+                # rows anyway; planning it that way keeps the stroke count
+                # and the time estimate honest.
+                and not self._plans_at_sign_resolution()
             ),
             cell_pixels=cell_pixels,
             max_brush_pixels=max_brush_pixels,
+        )
+
+    def _plans_at_sign_resolution(self) -> bool:
+        """Whether the plan's cells are the sign's own texels.
+
+        Max quality, or a custom size within the painter's one-to-one slop
+        of the sign's resolution, when that resolution is known.
+        """
+
+        cap = self._sign_resolution_cap()
+        if cap is None:
+            return self.quality_combo.currentText() == MAX_QUALITY_PRESET
+        return (
+            abs(self.logical_width_spin.value() - cap[0]) <= 2
+            and abs(self.logical_height_spin.value() - cap[1]) <= 2
         )
 
     def _texel_grid(self) -> Any:
@@ -10126,6 +10148,10 @@ class MainWindow(QMainWindow):
             LOGGER.exception("Could not open a run report")
             return
         self._run_report = report
+        # The exports the audits read land beside the log, latest last.
+        keep = getattr(painter, "keep_exports_in", None)
+        if keep is not None:
+            keep(report.directory)
         snapshot = self._paint_job_snapshot
         recorder = self._timelapse_recorder
         # The countdown snapshot is the truthful record; reading the live

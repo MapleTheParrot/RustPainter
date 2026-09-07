@@ -2863,7 +2863,12 @@ def test_interim_audit_refills_only_holes_in_finished_groups() -> None:
     )
     painter = Painter(MockInputController())
     indices, _underpaint, palette = plan_layers(plan)
-    layers = (indices, palette, Painter._final_group_map(plan))
+    layers = (
+        indices,
+        palette,
+        Painter._final_group_map(plan),
+        Painter._final_run_length_map(plan),
+    )
 
     class Export:
         rgb = np.zeros((2, 4, 3), dtype=np.float32)

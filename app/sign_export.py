@@ -107,6 +107,7 @@ class ExportWatcher:
         wait_seconds: float = EXPORT_WAIT_SECONDS,
         sleep: Callable[[float], None] = time.sleep,
         keep_copy_in: str | Path | None = None,
+        keep_name: str | None = None,
     ) -> SignExport | None:
         deadline = time.monotonic() + wait_seconds
         path: str | None = None
@@ -139,7 +140,7 @@ class ExportWatcher:
         if keep_copy_in is not None:
             try:
                 Path(keep_copy_in).mkdir(parents=True, exist_ok=True)
-                target = Path(keep_copy_in) / os.path.basename(path)
+                target = Path(keep_copy_in) / (keep_name or os.path.basename(path))
                 os.replace(path, target)
                 export = SignExport(export.rgb, export.painted, str(target))
                 return export
