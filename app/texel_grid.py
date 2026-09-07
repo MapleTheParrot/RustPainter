@@ -947,6 +947,19 @@ class TexelGridModel:
     residual: float = 0.0
     from_edges: bool = False
     captured_at: str = ""
+    # Where this grid sits in the sign's texture, once Rust's export has
+    # placed it: the texture is ``texture_columns`` x ``texture_rows``
+    # texels and grid texel (0, 0) is texture texel (``texture_offset_x``,
+    # ``texture_offset_y``).  A frame can hide a band of the texture -
+    # live, the ornate XXL frame showed 1000x489 of its 1024x512 texels,
+    # ten to twelve rows and columns under the frame on every side - and a
+    # plan laid out on the visible texels is read back from the export
+    # through this window.  A zero texture size means unplaced: the grid is
+    # taken to be the whole texture, as every grid was before.
+    texture_columns: int = 0
+    texture_rows: int = 0
+    texture_offset_x: int = 0
+    texture_offset_y: int = 0
     _AIM_SLACK_PIXELS: ClassVar[float] = 4.0
 
     def __post_init__(self) -> None:
@@ -973,12 +986,174 @@ class TexelGridModel:
                 raise ValueError(f"{name} must hold one pixel run per texel")
             if any(int(last) < int(first) for first, last in table):
                 raise ValueError(f"{name} runs must be first <= last")
+        if self.texture_columns and (
+            self.texture_offset_x < 0
+            or self.texture_offset_x + self.columns > self.texture_columns
+        ):
+            raise ValueError("The grid's columns must lie inside the texture's")
+        if self.texture_rows and (
+            self.texture_offset_y < 0 or self.texture_offset_y + self.rows > self.texture_rows
+        ):
+            raise ValueError("The grid's rows must lie inside the texture's")
 
     @property
     def swept(self) -> bool:
         """Whether the cursor tables were measured pixel by pixel."""
 
         return bool(self.aim_columns and self.aim_rows)
+
+    @property
+    def anchored(self) -> bool:
+        """Whether Rust's export has placed this grid in the sign's texture."""
+
+        return self.texture_columns > 0 and self.texture_rows > 0
+
+    @property
+    def texture_size(self) -> tuple[int, int]:
+        """The texture's (columns, rows): the grid's own until the export places it."""
+
+        if self.anchored:
+            return self.texture_columns, self.texture_rows
+        return self.columns, self.rows
+
+    def export_window(self, export: "SignExport") -> "SignExport | None":
+        """The part of an export that shows this grid's texels, one to one.
+
+        An anchored grid cuts its window out of a texture-sized export; an
+        unanchored one takes an export of its own size whole.  None when the
+        export is not this texture's size.
+        """
+
+        from .sign_export import SignExport  # noqa: F401  (type only)
+
+        if (export.columns, export.rows) == (self.columns, self.rows) and not self.anchored:
+            return export
+        if (export.columns, export.rows) != self.texture_size:
+            return None
+        if not self.anchored:
+            return export
+        return export.window(
+            self.texture_offset_x, self.texture_offset_y, self.columns, self.rows
+        )
+
+    def anchored_to(
+        self,
+        texture_columns: int,
+        texture_rows: int,
+        offset_x: int,
+        offset_y: int,
+    ) -> "TexelGridModel":
+        """This grid, placed at ``(offset_x, offset_y)`` in a texture of that size."""
+
+        from dataclasses import replace
+
+        return replace(
+            self,
+            texture_columns=int(texture_columns),
+            texture_rows=int(texture_rows),
+            texture_offset_x=int(offset_x),
+            texture_offset_y=int(offset_y),
+        )
+
+    def reindexed(
+        self,
+        *,
+        axis: str,
+        intercept: float,
+        slope: float,
+        canvas: Any,
+        texture_count: int,
+    ) -> "TexelGridModel":
+        """Re-count one axis from what the export showed of this grid's dots.
+
+        The export placed this grid's texel ``k`` at texture texel
+        ``intercept + slope * k`` along ``axis`` (``"x"`` or ``"y"``).  A
+        slope of one and a whole intercept mean the count was right and only
+        the offset is news; anything else means the lattice was counted
+        wrong - a ladder that locked onto a wrong rung - and it is laid
+        again through the same screen positions with the pitch the export
+        proved, covering the texels whose centres fall inside ``canvas``,
+        and placed in the texture by index.  The cursor lattice, its shear
+        and its inverse map are scaled with it; the aim audit's per-index
+        nudges no longer describe the new indices and are dropped.
+        """
+
+        from dataclasses import replace
+
+        if slope <= 0.0 or not np.isfinite(slope) or not np.isfinite(intercept):
+            raise ValueError("The export fit must have a positive, finite slope")
+        if axis == "x":
+            pitch, origin = self.pitch_x, self.origin_x
+            aim_pitch, aim_origin = self.aim_pitch_x, self.aim_origin_x
+            low, extent = float(canvas.left), float(canvas.width)
+            aim_map = self.aim_map_x
+        elif axis == "y":
+            pitch, origin = self.pitch_y, self.origin_y
+            aim_pitch, aim_origin = self.aim_pitch_y, self.aim_origin_y
+            low, extent = float(canvas.top), float(canvas.height)
+            aim_map = self.aim_map_y
+        else:
+            raise ValueError("axis must be 'x' or 'y'")
+        new_pitch = pitch / slope
+        new_aim_pitch = aim_pitch / slope
+        # Grid texel k landed on texture texel intercept + slope * k, so the
+        # continuous texture coordinate of old continuous index x is
+        # shift + slope * x with the half-texel centres accounted for.  The
+        # first new texel is the texture texel whose centre is the first
+        # inside the canvas; the count runs to the last such.
+        shift = intercept + 0.5 - 0.5 * slope
+
+        def centre_of(texture_index: int) -> float:
+            old = (texture_index + 0.5 - shift) / slope
+            return origin + old * pitch
+
+        first = int(math.ceil(shift + slope * ((low - origin) / pitch) - 0.5))
+        first = min(max(first, 0), texture_count - 1)
+        while first > 0 and centre_of(first - 1) >= low:
+            first -= 1
+        while first < texture_count - 1 and centre_of(first) < low:
+            first += 1
+        last = first
+        while last + 1 < texture_count and centre_of(last + 1) < low + extent:
+            last += 1
+        count = last - first + 1
+        if count < 2:
+            raise ValueError("The export leaves fewer than two texels on the canvas")
+        new_origin = origin + ((first - shift) / slope) * pitch
+        new_aim_origin = aim_origin + ((first - shift) / slope) * aim_pitch
+        a, b, c, d = aim_map
+        new_map = (
+            (slope * a + shift - first, slope * b, slope * c, slope * d)
+            if b != 0.0
+            else aim_map
+        )
+        if axis == "x":
+            return replace(
+                self,
+                columns=count,
+                pitch_x=new_pitch,
+                origin_x=new_origin,
+                aim_pitch_x=new_aim_pitch,
+                aim_origin_x=new_aim_origin,
+                aim_map_x=new_map,
+                aim_nudge_x=(),
+                aim_nudge_y=(),
+                texture_columns=int(texture_count),
+                texture_offset_x=int(first),
+            )
+        return replace(
+            self,
+            rows=count,
+            pitch_y=new_pitch,
+            origin_y=new_origin,
+            aim_pitch_y=new_aim_pitch,
+            aim_origin_y=new_aim_origin,
+            aim_map_y=new_map,
+            aim_nudge_x=(),
+            aim_nudge_y=(),
+            texture_rows=int(texture_count),
+            texture_offset_y=int(first),
+        )
 
     @staticmethod
     def _table_position(table: tuple[tuple[int, int], ...], t: float) -> float:
@@ -1244,6 +1419,11 @@ class TexelGridModel:
             value["aimColumns"] = [[int(a), int(b)] for a, b in self.aim_columns]
         if self.aim_rows:
             value["aimRows"] = [[int(a), int(b)] for a, b in self.aim_rows]
+        if self.texture_columns or self.texture_rows:
+            value["textureColumns"] = int(self.texture_columns)
+            value["textureRows"] = int(self.texture_rows)
+            value["textureOffsetX"] = int(self.texture_offset_x)
+            value["textureOffsetY"] = int(self.texture_offset_y)
         return value
 
     @classmethod
@@ -1274,6 +1454,10 @@ class TexelGridModel:
             residual=float(value.get("residual", 0.0)),
             from_edges=bool(value.get("fromEdges", False)),
             captured_at=str(value.get("capturedAt") or ""),
+            texture_columns=int(value.get("textureColumns", 0)),
+            texture_rows=int(value.get("textureRows", 0)),
+            texture_offset_x=int(value.get("textureOffsetX", 0)),
+            texture_offset_y=int(value.get("textureOffsetY", 0)),
         )
 
 
@@ -1436,6 +1620,282 @@ def snap_to_texture_sizes(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ExportAnchor:
+    """Where a batch of the grid's dots turned up in Rust's export.
+
+    ``found`` painted texels were in the export; ``matched`` of the ``dots``
+    could be paired with one.  Along each axis the export placed grid texel
+    ``k`` at texture texel ``intercept + slope * k``; ``exact`` on an axis
+    means the slope is one within half a texel over the grid and the
+    intercept whole, so the grid's count is right and ``offset`` is where
+    it starts in the texture.  ``stale`` means the export matched the
+    previous batch's dots better than this one's: it has not caught up.
+    """
+
+    dots: int
+    found: int
+    matched: int
+    offset_x: int
+    offset_y: int
+    slope_x: float
+    intercept_x: float
+    slope_y: float
+    intercept_y: float
+    exact_x: bool
+    exact_y: bool
+    stale: bool = False
+    # Whether the slope fit paired enough of the dots to be a measurement of
+    # the count: a recount is made from it only when it did.
+    fitted: bool = False
+
+    @property
+    def exact(self) -> bool:
+        return self.exact_x and self.exact_y
+
+
+# The share of a batch's dots the export must show, at the grid's own
+# lattice, for the grid to be placed by it - and the share that must be
+# found at all before the export is believed to have caught up.
+EXPORT_ANCHOR_MATCH_FRACTION = 0.9
+EXPORT_ANCHOR_FOUND_FRACTION = 0.5
+# The share of the dots a slope fit must pair before it is believed to have
+# measured the count (a fit through a few chance coincidences is not).
+EXPORT_ANCHOR_FIT_FRACTION = 0.8
+
+
+def _offset_votes(
+    dots: Sequence[tuple[int, int]], points: np.ndarray
+) -> tuple[tuple[int, int], int]:
+    """The (du, dv) most dots share with a painted texel, and how many do."""
+
+    if points.size == 0:
+        return (0, 0), 0
+    us = np.asarray([u for u, _v in dots], dtype=np.int64)
+    vs = np.asarray([v for _u, v in dots], dtype=np.int64)
+    du = points[:, 0][None, :] - us[:, None]
+    dv = points[:, 1][None, :] - vs[:, None]
+    keys = (du.ravel() + 1_000_000) * 4_000_000 + (dv.ravel() + 1_000_000)
+    values, counts = np.unique(keys, return_counts=True)
+    best = int(np.argmax(counts))
+    key = int(values[best])
+    return (int(key // 4_000_000 - 1_000_000), int(key % 4_000_000 - 1_000_000)), int(counts[best])
+
+
+def _matches_at(
+    dots: Sequence[tuple[int, int]], painted: np.ndarray, offset: tuple[int, int]
+) -> int:
+    rows, columns = painted.shape
+    du, dv = offset
+    return sum(
+        1
+        for u, v in dots
+        if 0 <= u + du < columns and 0 <= v + dv < rows and painted[v + dv, u + du]
+    )
+
+
+def fit_export_anchor(
+    dots: Sequence[tuple[int, int]],
+    painted: np.ndarray,
+    *,
+    grid_columns: int,
+    grid_rows: int,
+    previous_dots: Sequence[tuple[int, int]] | None = None,
+) -> ExportAnchor:
+    """Place a grid in the texture from where its dots appeared in the export.
+
+    ``dots`` are grid texels a batch of Size-1 presses was aimed at, on a
+    sign cleared first, so every painted texel in ``painted`` (the export's
+    alpha mask) is one of them - or a dot of ``previous_dots``, the batch
+    before, when the export has not caught up.  The commonest displacement
+    between a dot and a painted texel is the offset; when the dots do not
+    all sit at that offset the lattice was counted wrong, and a line is
+    fitted through the dots that can be paired with a texel, growing out
+    from the ones the offset placed, so the slope says by how much.
+    """
+
+    dots = [(int(u), int(v)) for u, v in dots]
+    points = np.argwhere(painted)[:, ::-1].astype(np.int64)  # (u, v) per painted texel
+    found = int(points.shape[0])
+    if not dots or found == 0:
+        return ExportAnchor(len(dots), found, 0, 0, 0, 1.0, 0.0, 1.0, 0.0, False, False)
+    offset, votes = _offset_votes(dots, points)
+    matched = _matches_at(dots, painted, offset)
+    stale = False
+    if previous_dots:
+        previous_offset, _ = _offset_votes(previous_dots, points)
+        if _matches_at(previous_dots, painted, previous_offset) > matched:
+            stale = True
+    if matched >= math.ceil(EXPORT_ANCHOR_MATCH_FRACTION * len(dots)):
+        return ExportAnchor(
+            len(dots), found, matched, offset[0], offset[1],
+            1.0, float(offset[0]), 1.0, float(offset[1]), True, True, stale, True,
+        )
+    if stale or found < math.ceil(EXPORT_ANCHOR_FOUND_FRACTION * len(dots)):
+        # Not caught up: too few of the dots are there to say where they sit.
+        return ExportAnchor(
+            len(dots), found, matched, offset[0], offset[1],
+            1.0, float(offset[0]), 1.0, float(offset[1]), False, False, stale,
+        )
+    # The dots are not all at one offset: the count is off.  Each axis
+    # offers the lines most dots line up under on its own; the pair of
+    # lines under which most dots have a texel in *both* coordinates wins.
+    # One axis alone cannot tell the right pairing from one shifted by a
+    # dot (dots spaced evenly along it pair with their neighbours' texels
+    # just as well); the other axis' stagger settles it.
+    us = np.asarray([u for u, _v in dots], dtype=np.float64)
+    vs = np.asarray([v for _u, v in dots], dtype=np.float64)
+    tus = points[:, 0].astype(np.float64)
+    tvs = points[:, 1].astype(np.float64)
+    best: tuple[int, float, float, float, float, float] | None = None
+    for ax_, bx_ in _axis_candidates(us, tus):
+        for ay_, by_ in _axis_candidates(vs, tvs):
+            paired_dots = _paired_in_both(us, vs, tus, tvs, ax_, bx_, ay_, by_)
+            count = int(paired_dots.sum())
+            key = (count, -(abs(bx_ - 1.0) + abs(by_ - 1.0)))
+            if best is None or key > (best[0], -best[1]):
+                best = (count, abs(bx_ - 1.0) + abs(by_ - 1.0), ax_, bx_, ay_, by_)
+    if best is None:
+        return ExportAnchor(
+            len(dots), found, matched, offset[0], offset[1],
+            1.0, float(offset[0]), 1.0, float(offset[1]), False, False, stale,
+        )
+    ax, bx, ay, by = best[2], best[3], best[4], best[5]
+    # Refine both lines on the dots paired in both coordinates.
+    for _ in range(2):
+        paired_dots = _paired_in_both(us, vs, tus, tvs, ax, bx, ay, by)
+        if paired_dots.sum() < 3:
+            break
+        nearest = _nearest_points(us, vs, tus, tvs, ax, bx, ay, by)
+        x_u, y_u = us[paired_dots], tus[nearest[paired_dots]]
+        x_v, y_v = vs[paired_dots], tvs[nearest[paired_dots]]
+        if float(np.ptp(x_u)) < 1e-9 or float(np.ptp(x_v)) < 1e-9:
+            break
+        bx, ax = (float(c) for c in np.polyfit(x_u, y_u, 1))
+        by, ay = (float(c) for c in np.polyfit(x_v, y_v, 1))
+    paired_count = int(_paired_in_both(us, vs, tus, tvs, ax, bx, ay, by).sum())
+    fitted = paired_count >= math.ceil(EXPORT_ANCHOR_FIT_FRACTION * len(dots))
+    if not fitted:
+        return ExportAnchor(
+            len(dots), found, matched, offset[0], offset[1],
+            1.0, float(offset[0]), 1.0, float(offset[1]), False, False, stale,
+        )
+    exact_x = abs(bx - 1.0) * max(1, grid_columns - 1) <= 0.5 and abs(ax - round(ax)) <= 0.3
+    exact_y = abs(by - 1.0) * max(1, grid_rows - 1) <= 0.5 and abs(ay - round(ay)) <= 0.3
+    return ExportAnchor(
+        len(dots), found, paired_count,
+        int(round(ax)) if exact_x else offset[0],
+        int(round(ay)) if exact_y else offset[1],
+        float(bx), float(ax), float(by), float(ay), exact_x, exact_y, stale, True,
+    )
+
+
+# Slopes (texture texels per grid texel) the anchor fit considers - a
+# thousandth apart, so the line through a right slope's dots drifts under a
+# texel across a thousand of them - and how close a painted texel must sit
+# to a dot's fitted place to count for it.
+_ANCHOR_SLOPES = np.linspace(0.8, 1.2, 401)
+_ANCHOR_INLIER_TEXELS = 0.6
+_ANCHOR_CANDIDATES_PER_AXIS = 6
+
+
+def _axis_candidates(
+    dots: np.ndarray, texels: np.ndarray, keep: int = _ANCHOR_CANDIDATES_PER_AXIS
+) -> list[tuple[float, float]]:
+    """Lines ``texel = intercept + slope * dot`` most dots line up under, one axis.
+
+    For every candidate slope the intercept most dot-texel pairs agree on
+    (to half a texel) is found and its dots counted; the ``keep`` distinct
+    best lines, each refined by least squares through its pairs, come back
+    as ``(intercept, slope)``, best first.
+    """
+
+    if dots.size == 0 or texels.size == 0:
+        return []
+    scored: list[tuple[int, float, float, float]] = []  # count, |slope-1|, slope, intercept
+    for slope in _ANCHOR_SLOPES:
+        residual = texels[None, :] - slope * dots[:, None]
+        bins = np.round(residual * 2.0) / 2.0
+        values, counts = np.unique(bins, return_counts=True)
+        candidate = float(values[int(np.argmax(counts))])
+        near = np.abs(residual - candidate) <= _ANCHOR_INLIER_TEXELS
+        count = int(near.any(axis=1).sum())
+        if count >= 3:
+            scored.append((count, abs(float(slope) - 1.0), float(slope), candidate))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    lines: list[tuple[float, float]] = []
+    for count, _distance, slope, intercept in scored:
+        if len(lines) >= keep:
+            break
+        centre = float(np.mean(dots))
+        if any(
+            abs((intercept + slope * centre) - (a + b * centre)) <= 1.0
+            and abs(slope - b) <= 0.01
+            for a, b in lines
+        ):
+            continue
+        for _ in range(2):
+            residual = texels[None, :] - (intercept + slope * dots[:, None])
+            rows_with = (np.abs(residual) <= _ANCHOR_INLIER_TEXELS).any(axis=1)
+            if rows_with.sum() < 3:
+                break
+            nearest = np.argmin(np.abs(residual), axis=1)
+            x = dots[rows_with]
+            y = texels[nearest[rows_with]]
+            if float(np.ptp(x)) < 1e-9:
+                break
+            fitted_slope, fitted_intercept = np.polyfit(x, y, 1)
+            slope, intercept = float(fitted_slope), float(fitted_intercept)
+        lines.append((intercept, slope))
+    return lines
+
+
+def _nearest_points(us, vs, tus, tvs, ax, bx, ay, by) -> np.ndarray:
+    """For every dot, the index of the painted texel nearest its fitted place."""
+
+    du = tus[None, :] - (ax + bx * us[:, None])
+    dv = tvs[None, :] - (ay + by * vs[:, None])
+    return np.argmin(np.maximum(np.abs(du), np.abs(dv)), axis=1)
+
+
+def _paired_in_both(us, vs, tus, tvs, ax, bx, ay, by) -> np.ndarray:
+    """Which dots have a painted texel within reach in both coordinates."""
+
+    du = tus[None, :] - (ax + bx * us[:, None])
+    dv = tvs[None, :] - (ay + by * vs[:, None])
+    return (np.maximum(np.abs(du), np.abs(dv)) <= _ANCHOR_INLIER_TEXELS).any(axis=1)
+
+
+def anchor_dot_texels(columns: int, rows: int, dots: int, trial: int) -> list[tuple[int, int]]:
+    """Grid texels for one batch of anchor dots: spread, staggered, jittered.
+
+    Every dot has its own column and its own row, kept a few texels from the
+    edges; the columns are spread across the sign with a small jitter so no
+    two dots are a constant stride apart, and the rows are staggered by a
+    stride coprime to their span, so a pairing shifted by a dot fits neither
+    axis.  Each ``trial`` staggers differently, so a batch cannot be
+    mistaken for the one before.
+    """
+
+    dots = max(4, int(dots))
+    span_u = max(1, columns - 8)
+    span_v = max(1, rows - 8)
+    # A row stride sharing a factor with the span repeats rows (37 on the
+    # XXL's 481-row span gave thirteen distinct rows); the first stride from
+    # 37 up that is coprime with the span visits every row once.
+    stride = 37
+    while math.gcd(stride, span_v) != 1:
+        stride += 1
+    texels = {
+        (
+            4 + min(span_u - 1, max(0, (k * span_u) // dots + ((k * 7 + trial * 3) % 5) - 2)),
+            4 + ((k * stride + trial * 29 + 11) % span_v),
+        )
+        for k in range(dots)
+    }
+    return sorted(texels)
+
+
 # Below this rendered pitch the aim audit runs after a successful probe: a
 # texel this small is at most a couple of game-side cursor steps wide on a
 # DPI-scaled display, and the smooth cursor map misplaces whole phase bands
@@ -1594,6 +2054,12 @@ _KNOWN_COUNT_TOLERANCE = 0.2
 # out within a few texels - which on a short axis it can (live: 61 rows read
 # at 5.31 px for a 64-row sign whose rows are 5.01 px).
 _KNOWN_PITCH_TOLERANCE = 0.005
+# A ladder pitch this close (relative) to the staircase's coarse pitch, on a
+# count short of the texture's, is a frame hiding part of the texture rather
+# than a ladder that miscounted: a rung counted wrong at the ladder's foot
+# throws its pitch several percent (live: 1.96 px read for 1.82), while the
+# coarse pitch is good to a couple of percent.
+_HIDDEN_BAND_PITCH_TOLERANCE = 0.04
 
 
 def _overhang_cost(overhang: float) -> float:
@@ -2099,13 +2565,46 @@ def measure_grid(
             aim_shear=aim_shear,
             aim_coefficients=(plane_a, plane_b, plane_c, plane_d),
         )
+        # Fewer texels than the texture holds, at a pitch the staircase's
+        # own coarse reading agrees with, is a frame hiding a band of the
+        # texture: live (ornate XXL, 2026-09-07) the ladder read 999 columns
+        # of 1.783 px and 490 rows of 1.819 px, and Rust's export showed
+        # exactly that - 1000x489 of its 1024x512 texels ever painted, ten
+        # to twelve hidden under the frame on every side.  Forcing the
+        # texture's count onto the visible sign squeezed the pitch 2.5%,
+        # put every export lookup on the wrong texel and left the picture
+        # streaked.  So a short count that is self-consistent stands; the
+        # export anchor (the painter's) places it in the texture.  A count
+        # over the texture's, or a short one whose pitch the staircase
+        # contradicts, is still a miscount and is re-placed on the count.
+        hidden_band = (
+            known_count is not None
+            and fit.count < known_count - _KNOWN_COUNT_SNAP_TEXELS
+            and fit.count >= (1.0 - _KNOWN_COUNT_TOLERANCE) * known_count
+            and staircase.coarse_pitch > 0
+            and abs(fit.pitch / staircase.coarse_pitch - 1.0) <= _HIDDEN_BAND_PITCH_TOLERANCE
+        )
+        if hidden_band:
+            LOGGER.info(
+                "%s: %d texels of %.4f px measured where the texture has %d; the "
+                "ladder and staircase pitches agree (%.4f vs %.4f coarse), so the "
+                "frame is taken to hide the other %d and the count stands",
+                name,
+                fit.count,
+                fit.pitch,
+                known_count,
+                fit.pitch,
+                staircase.coarse_pitch,
+                known_count - fit.count,
+            )
         miscounted = (
             known_count is not None
             and abs(fit.count - known_count) > _KNOWN_COUNT_SNAP_TEXELS
+            and not hidden_band
         )
         placed = (
             rescale_to_known_count(extent, edge_low, edge_high, known_count)
-            if known_count is not None
+            if known_count is not None and not hidden_band
             else None
         )
         # A count within a few texels can still carry a badly wrong pitch on

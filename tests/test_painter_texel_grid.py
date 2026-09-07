@@ -92,11 +92,16 @@ class ReplayingTexelSign(SimulatedSign):
         max_drag_texels_per_second: float = float("inf"),
         crossing_drags: bool = False,
         line_tool_badge: ScreenRect | None = None,
+        texture_margin: tuple[int, int, int, int] = (0, 0, 0, 0),
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.controller = controller
         self.profile = profile
+        # Texels of the texture the frame hides on the left, top, right and
+        # bottom: never shown, never paintable, but in every export (the
+        # ornate XXL hides ten to twelve on each side of its 1024x512).
+        self.texture_margin = texture_margin
         # The game's "LINE TOOL ACTIVE" badge: drawn over this screen box
         # in every capture taken while Shift is held, and a press or release
         # made inside it goes to the badge, not the sign.
@@ -380,6 +385,10 @@ class ReplayingTexelSign(SimulatedSign):
         painted = np.zeros((self.rows, self.columns), dtype=bool)
         for (c, r) in self.painted:
             painted[r, c] = True
+        left, top, right, bottom = self.texture_margin
+        if any(self.texture_margin):
+            rgb = np.pad(rgb, ((top, bottom), (left, right), (0, 0)))
+            painted = np.pad(painted, ((top, bottom), (left, right)))
         return SignExport(rgb=rgb, painted=painted, source="simulated")
 
     def _under_badge(self, position: tuple[int, int], shift_down: bool) -> bool:
@@ -1898,13 +1907,73 @@ def test_a_probe_that_miscounts_is_held_to_the_profiles_sign_size(monkeypatch, h
     assert set(sign.painted) == expected
 
 
-def test_a_plan_nearly_the_signs_size_is_refused_before_any_artwork() -> None:
+def test_the_export_places_the_grid_in_a_texture_the_frame_hides_part_of() -> None:
+    """Live (ornate XXL, 2026-09-07): the frame hides ten to twelve texels of
+    the 1024x512 texture on every side.  The grid counts the texels the sign
+    shows; the profile's catalogue names the whole texture, and the count,
+    short of it but self-consistent, stands.  The anchor dots then turn up
+    in the export at an offset, the grid is placed there, and every export
+    of the job - the timing probe's, the dab probe's, the audits' - is read
+    through that window, so the job is texel-exact end to end."""
+
+    controller = MockInputController()
+    controller.emits_real_input = True  # type: ignore[misc]
+    profile = _profile_with_download()
+    profile.metadata["sign_texture_size"] = [150, 75]
+    sign = ReplayingTexelSign(
+        controller,
+        profile,
+        columns=128,
+        rows=64,
+        origin=(99.4, 100.8),
+        pitch=(5.02, 5.01),
+        cursor_shift=(1.3, -0.7),
+        texture_margin=(10, 6, 12, 5),
+    )
+    reads = 0
+
+    def export():
+        nonlocal reads
+        reads += 1
+        return sign.export()
+
+    painter = _impatient(Painter(controller, screen_capture=sign.capture))
+    painter._DAB_PROBE_MIN_DABS = 0  # type: ignore[misc]
+    painter.use_export_reader(export)
+
+    assert painter.start(_dab_plan(), profile, _settings())
+    assert painter.wait(60.0)
+    assert painter.state is PainterState.COMPLETED, painter.state_reason
+    grid = painter.measured_texel_grid
+    assert grid is not None and grid.anchored
+    assert (grid.columns, grid.rows) == (128, 64)
+    assert grid.texture_size == (150, 75)
+    assert (grid.texture_offset_x, grid.texture_offset_y) == (10, 6)
+    assert painter.measured_export_lag_seconds == pytest.approx(Painter._EXPORT_LAG_WAITS[0])
+    assert painter.measured_detail_size == pytest.approx(1.0)  # proved on the export
+    assert reads > 2
+    sign.capture(profile.canvas)
+    expected = {(x, y) for y in (12, 30, 50) for x in (20, 25, 30, 61, 100)} | {
+        (x, 40) for x in range(4, 61)
+    }
+    assert set(sign.painted) == expected
+    # The stored grid carries its place in the texture for the next job.
+    from app.texel_grid import TexelGridModel
+
+    assert TexelGridModel.from_dict(grid.to_dict()) == grid
+
+
+def test_a_plan_nearly_the_signs_size_is_resampled_onto_its_texels() -> None:
     """Live on the XXL ornate frame: a 906x491 plan, made at a grid an earlier
     job had miscounted, met a job that measured 1024x512.  Stretched to fit,
     every stroke was still one texel tall, so a texel row went bare every two
-    dozen and the picture came out in horizontal streaks.  The job now stops
-    as soon as the grid is settled - before the timing probes and before any
-    artwork - wipes its probe strokes and says what to do."""
+    dozen and the picture came out in horizontal streaks.  Such a plan is now
+    laid out on the measured grid's texels like any other - every texel
+    painted once, in the colour of the cell its centre falls in - and the
+    job paints it whole."""
+
+    from app.native_plan import nativize_plan
+    from app.verification import plan_layers
 
     controller = MockInputController()
     controller.emits_real_input = True  # type: ignore[misc]
@@ -1931,17 +2000,15 @@ def test_a_plan_nearly_the_signs_size_is_refused_before_any_artwork() -> None:
 
     assert painter.start(plan, profile, _settings())
     assert painter.wait(30.0)
-    assert painter.state is PainterState.ERROR, painter.state_reason
-    reason = painter.state_reason or ""
-    assert "113x61" in reason and "128x64" in reason
-    assert "no artwork was painted" in reason
-    assert "Max quality" in reason
+    assert painter.state is PainterState.COMPLETED, painter.state_reason
     grid = painter.measured_texel_grid
     assert grid is not None and (grid.columns, grid.rows) == (128, 64)
-    # The probe strokes were wiped and nothing of the plan went down.
+    executed = painter.executed_plan
+    assert executed is not None and (executed.width, executed.height) == (128, 64)
+    indices, _under, _palette = plan_layers(nativize_plan(plan, 128, 64))
+    expected = {(int(u), int(v)) for v, u in zip(*np.nonzero(indices >= 0))}
     sign.capture(profile.canvas)
-    assert set(sign.painted) == set()
-    assert not controller.held_buttons
+    assert set(sign.painted) == expected
 
 
 def test_a_resumed_session_planned_at_another_texel_count_is_refused() -> None:
@@ -1996,35 +2063,26 @@ def test_a_resumed_session_planned_at_another_texel_count_is_refused() -> None:
     assert not any(profile.clear_button.contains(*p) for p in positions)
 
 
-def test_only_a_plan_between_one_to_one_and_a_covering_stretch_is_a_mismatch() -> None:
-    """Exact and near-exact plans lay one-to-one; a coarser plan's brush
-    covers whole texels between its cells and stretches cleanly, on one axis
-    or both.  What is refused is the band in between, where cells are finer
-    than the one-texel brush can bridge - and a plan finer than the grid,
-    whose cells fight over texels.  A plan made at the very count the
-    profile stored names that count as the reason."""
+def test_every_plan_on_a_measured_grid_is_laid_out_as_texel_rows() -> None:
+    """A plan a texel or two off the grid keeps its count and maps one-to-one;
+    a coarser plan (a lower preset) and a finer one (planned for the texture
+    the frame hides part of) are both resampled onto the grid's texels - no
+    plan is stretched with its bands, and none is refused.  Live (ornate
+    XXL, 2026-09-07) a 512x257 plan painted with its 5-cell bands left 6,800
+    texels bare along every band seam."""
 
+    from app.native_plan import is_native
     from app.texel_grid import TexelGridModel
 
     controller = MockInputController()
     profile = _profile()
     assert profile.canvas is not None
     canvas = profile.canvas
-    stored = TexelGridModel(
-        columns=113,
-        rows=61,
-        pitch_x=canvas.width / 113,
-        pitch_y=canvas.height / 61,
-        origin_x=float(canvas.left),
-        origin_y=float(canvas.top),
-    )
-    profile.metadata["texel_grid"] = stored.to_dict()
     painter = Painter(controller)
-    groups = (ColorGroup((40, 80, 160), (Stroke(0, 0, 0, 0),), 1),)
-    painter.configure(PaintPlan(113, 61, groups), profile, _settings())
-    job = painter._job
-    assert job is not None
-    job.texel_grid = TexelGridModel(
+    groups = (
+        ColorGroup((40, 80, 160), (Stroke(0, 0, 9, 0), Stroke(3, 3, 3, 3)), 11, brush_diameter=3),
+    )
+    grid = TexelGridModel(
         columns=128,
         rows=64,
         pitch_x=canvas.width / 128,
@@ -2032,32 +2090,31 @@ def test_only_a_plan_between_one_to_one_and_a_covering_stretch_is_a_mismatch() -
         origin_x=float(canvas.left),
         origin_y=float(canvas.top),
     )
+    for size, expected in (
+        ((128, 64), (128, 64)),
+        ((127, 63), (127, 63)),  # a texel off: one-to-one, its own count
+        ((64, 32), (128, 64)),  # a coarser preset
+        ((100, 50), (128, 64)),
+        ((140, 70), (128, 64)),  # finer than the sign shows
+        ((120, 64), (128, 64)),
+    ):
+        painter.configure(PaintPlan(*size, groups), profile, _settings())
+        job = painter._job
+        assert job is not None
+        job.texel_grid = grid
+        painter._adopt_native_plan(job)
+        assert (job.plan.width, job.plan.height) == expected, size
+        assert is_native(job.plan, *expected), size
+        assert job.stroke_origins is not None and len(job.stroke_origins) == job.plan.stroke_count
+        assert job.original_total == 2
 
-    reason = painter._plan_grid_mismatch(job)
-    assert reason is not None
-    assert "an earlier job counted on this sign" in reason
-    assert "columns and rows" in reason
-    assert "no artwork was painted" in reason
-    job.start_stroke = 5
-    resumed = painter._plan_grid_mismatch(job)
-    assert resumed is not None and "fresh job" in resumed and "clear the sign" in resumed
-    job.start_stroke = 0
-
-    for size in ((128, 64), (127, 63), (126, 66), (64, 32), (128, 32), (32, 64), (100, 50)):
-        job.plan = PaintPlan(*size, groups)
-        assert painter._plan_grid_mismatch(job) is None, size
-    for size in ((120, 64), (128, 60), (1000 // 8, 67), (140, 70)):
-        job.plan = PaintPlan(*size, groups)
-        mismatch = painter._plan_grid_mismatch(job)
-        assert mismatch is not None, size
-        assert "a sign of a different texel count" in mismatch
-    job.plan = PaintPlan(120, 64, groups)
-    assert "the columns in between bare" in (painter._plan_grid_mismatch(job) or "")
-
-    # Without a grid, or with one that no longer sits on the rectangle, the
-    # rectangle aim is used and there is nothing to compare against.
+    # Without a grid the plan is left as it is: the brush-model aim stretches it.
+    painter.configure(PaintPlan(64, 32, groups), profile, _settings())
+    job = painter._job
+    assert job is not None
     job.texel_grid = None
-    assert painter._plan_grid_mismatch(job) is None
+    painter._adopt_native_plan(job)
+    assert (job.plan.width, job.plan.height) == (64, 32)
 
 
 def test_frame_covered_edge_texels_are_left_out_of_the_plan() -> None:

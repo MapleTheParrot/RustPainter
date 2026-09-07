@@ -69,6 +69,23 @@ class SignExport:
     def rows(self) -> int:
         return int(self.rgb.shape[0])
 
+    def window(self, left: int, top: int, columns: int, rows: int) -> "SignExport":
+        """The ``columns`` x ``rows`` texels from ``(left, top)``, as their own export.
+
+        A frame can hide a band of the texture all round (live, ten to
+        twelve texels on every side of the ornate XXL), and a plan laid out
+        on the visible texels is read back through this window so texel
+        (u, v) of the plan is texel (u, v) of the result.
+        """
+
+        if left < 0 or top < 0 or left + columns > self.columns or top + rows > self.rows:
+            raise ValueError("The window must lie inside the export")
+        return SignExport(
+            rgb=self.rgb[top : top + rows, left : left + columns],
+            painted=self.painted[top : top + rows, left : left + columns],
+            source=f"{self.source}[{left}:{left + columns},{top}:{top + rows}]",
+        )
+
 
 def load_export(path: str | Path) -> SignExport:
     image = Image.open(path).convert("RGBA")

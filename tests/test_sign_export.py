@@ -80,3 +80,22 @@ def test_the_watcher_can_keep_the_export_in_a_run_folder(tmp_path: Path) -> None
     assert export is not None
     assert Path(export.source).parent == tmp_path / "run"
     assert not list(tmp_path.glob("artists_canvas_*.png"))
+
+
+def test_an_export_window_reads_the_visible_texels_one_to_one() -> None:
+    import numpy as np
+    import pytest
+
+    from app.sign_export import SignExport
+
+    rgb = np.zeros((512, 1024, 3), dtype=np.float32)
+    painted = np.zeros((512, 1024), dtype=bool)
+    rgb[12, 10] = (1.0, 2.0, 3.0)
+    painted[12, 10] = True
+    export = SignExport(rgb=rgb, painted=painted, source="x")
+    window = export.window(10, 12, 1000, 489)
+    assert (window.columns, window.rows) == (1000, 489)
+    assert window.painted[0, 0] and window.painted.sum() == 1
+    assert tuple(window.rgb[0, 0]) == (1.0, 2.0, 3.0)
+    with pytest.raises(ValueError):
+        export.window(30, 12, 1000, 489)

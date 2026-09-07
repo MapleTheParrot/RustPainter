@@ -7,34 +7,51 @@ brush has a soft rim whose partial coverage depends on where inside a
 texel the cursor sits - a sub-pixel the cursor cannot be placed to at
 under two screen pixels per texel - and that rim is exactly the one-texel
 strip of half-transparent canvas a finished sign showed along every band.
+Live on a 1024x512 sign painted from a 512x257 plan with three- and
+five-cell bands (2026-09-07), the game's own export showed 6,800 texels
+never touched and 8,000 more only half covered, in streaks along every
+band seam, after three screen-read touch-up passes.
 
-So a plan is executed at texel resolution with that one brush.  A plan
-drawn at some other resolution - a coarse "very high" preset, a plan with
-a three-cell fill brush - is converted here: every cell maps onto the
-block of texels it covers, every fill band onto its texel rows, and each
-texel row becomes one stroke.  Colour order is kept, which is what the
-planners' overpainting rests on.  Nothing is estimated about coverage: the
-strokes ARE the texels.
+So a plan is executed at texel resolution with that one brush, whatever
+resolution it was drawn at.  Every texel takes the colour of the cell its
+centre falls in - the cell's *final* colour, after every band and detail
+stroke the planners layered on it - and each run of same-coloured texels
+along a row becomes one stroke.  Nothing is overpainted: a texel is
+painted once, so a coarse plan's bands cost no more strokes than its
+picture has runs.  Colour order is kept.  Nothing is estimated about
+coverage: the strokes ARE the texels.
+
+A plan finer than the sign (planned for a texture the frame turned out to
+hide part of) is resampled the same way: the cells whose centres share a
+texel yield to the one the texel's centre falls in, and no texel is
+painted twice.
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
+import numpy as np
 
 from .models import ColorGroup, PaintPlan, Stroke
 
 
 def cell_span(index: int, cells: int, texels: int) -> tuple[int, int]:
-    """The texels a cell covers along one axis, inclusive, tiling exactly.
+    """The texels whose centres fall in one cell along an axis, inclusive.
 
-    ``cells`` logical cells share ``texels`` texels: cell ``i`` starts at
-    ``floor(i * texels / cells)`` and ends before the next cell starts, so
-    no texel belongs to two cells and none to none.
+    ``cells`` logical cells share ``texels`` texels.  Texel ``t`` belongs to
+    the cell its centre lies in, ``floor((t + 0.5) * cells / texels)``, so
+    neighbouring cells tile the texels exactly with none shared and none
+    left over.  When there are more cells than texels some cells own no
+    texel at all, and the span comes back empty (``start > end``).
     """
 
-    start = (index * texels) // cells
-    end = ((index + 1) * texels) // cells - 1
-    return start, max(start, end)
+    if cells <= 0 or texels <= 0:
+        raise ValueError("Cells and texels must be positive")
+    # t >= index * texels / cells - 0.5  <=>  2t >= (2 * index * texels - cells) / cells
+    numerator = 2 * index * texels - cells
+    start = -((-numerator) // (2 * cells))
+    numerator_next = 2 * (index + 1) * texels - cells
+    end = -((-numerator_next) // (2 * cells)) - 1
+    return max(0, start), min(texels - 1, end)
 
 
 def band_rows(stroke: Stroke, diameter: int, height: int) -> tuple[int, int]:
@@ -54,53 +71,87 @@ def is_native(plan: PaintPlan, columns: int, rows: int) -> bool:
     )
 
 
-def nativize_plan(plan: PaintPlan, columns: int, rows: int) -> PaintPlan:
-    """The same painting as texel-row strokes on a ``columns`` x ``rows`` sign.
+def _cell_owners(plan: PaintPlan) -> tuple[np.ndarray, np.ndarray]:
+    """Replay the plan: which stroke last painted every cell, and each stroke's group.
 
-    Horizontal strokes (and dabs) become one stroke per texel row of the
-    block they cover; a stroke's sweep direction is kept so a serpentine
-    order stays serpentine.  A diagonal stroke - which no planner in this
-    application emits - is rasterised cell by cell.
+    Returns ``(owner, group_of)``: ``owner`` holds the plan-wide index of the
+    stroke that gave a cell its final colour (``-1`` where nothing reaches)
+    and ``group_of[k]`` the colour group stroke ``k`` belongs to.  Coverage
+    follows :func:`app.verification.plan_layers` exactly - a band brush
+    widens a stroke's rows, and a stroke's bounding box is what it paints -
+    so the texels laid out here are the ones the verifier later expects.
+    """
+
+    owner = np.full((plan.height, plan.width), -1, dtype=np.int32)
+    group_of: list[int] = []
+    index = 0
+    for group_index, group in enumerate(plan.color_groups):
+        for stroke in group.strokes:
+            top, bottom = band_rows(stroke, group.brush_diameter, plan.height)
+            x0 = max(0, min(stroke.start_x, stroke.end_x))
+            x1 = min(plan.width - 1, max(stroke.start_x, stroke.end_x))
+            if top <= bottom and x0 <= x1:
+                owner[top : bottom + 1, x0 : x1 + 1] = index
+            group_of.append(group_index)
+            index += 1
+    return owner, np.asarray(group_of, dtype=np.int32)
+
+
+def _texel_cells(cells: int, texels: int) -> np.ndarray:
+    """For every texel along an axis, the cell its centre falls in."""
+
+    t = np.arange(texels, dtype=np.int64)
+    return ((2 * t + 1) * cells) // (2 * texels)
+
+
+def nativize_with_origins(
+    plan: PaintPlan, columns: int, rows: int
+) -> tuple[PaintPlan, tuple[int, ...]]:
+    """The same painting as texel-row strokes, and each stroke's source.
+
+    Every texel of the ``columns`` x ``rows`` sign takes the final colour of
+    the cell its centre falls in, and each row's runs of one colour become
+    strokes with the one-texel brush, grouped by colour in the plan's colour
+    order.  The second value gives, for every native stroke, the index (in
+    plan order) of the original stroke that last painted its texels, in
+    non-decreasing order, so a job's progress and a resumed job's place can
+    keep referring to the plan the user was shown.
     """
 
     if is_native(plan, columns, rows):
-        return plan
+        return plan, tuple(range(plan.stroke_count))
     if plan.width <= 0 or plan.height <= 0 or columns <= 0 or rows <= 0:
         raise ValueError("Plan and sign dimensions must be positive")
+    owner, group_of = _cell_owners(plan)
+    col_cell = _texel_cells(plan.width, columns)
+    row_cell = _texel_cells(plan.height, rows)
+    owner_t = owner[row_cell[:, None], col_cell[None, :]]
+    group_t = np.where(owner_t >= 0, group_of[np.maximum(owner_t, 0)], -1)
     groups: list[ColorGroup] = []
-    for group in plan.color_groups:
+    origins: list[int] = []
+    painted = 0
+    for group_index, group in enumerate(plan.color_groups):
+        mask = group_t == group_index
+        runs: list[tuple[int, int, int, int]] = []  # origin, row, first, last
+        for v in np.flatnonzero(mask.any(axis=1)):
+            row = mask[v]
+            padded = np.concatenate(([False], row, [False]))
+            edges = np.flatnonzero(padded[1:] != padded[:-1])
+            starts, ends = edges[0::2], edges[1::2] - 1
+            for first, last in zip(starts.tolist(), ends.tolist()):
+                origin = int(owner_t[v, first : last + 1].max())
+                runs.append((origin, int(v), first, last))
+        runs.sort()
         strokes: list[Stroke] = []
         covered = 0
-        for stroke in group.strokes:
-            top_cell, bottom_cell = band_rows(stroke, group.brush_diameter, plan.height)
-            first_row = cell_span(top_cell, plan.height, rows)[0]
-            last_row = cell_span(bottom_cell, plan.height, rows)[1]
-            if stroke.start_y == stroke.end_y or stroke.start_x == stroke.end_x:
-                left_cell = min(stroke.start_x, stroke.end_x)
-                right_cell = max(stroke.start_x, stroke.end_x)
-                if stroke.start_y != stroke.end_y:
-                    # A vertical run: its own cells' rows, one stroke each.
-                    left_cell = right_cell = stroke.start_x
-                first_col = cell_span(left_cell, plan.width, columns)[0]
-                last_col = cell_span(right_cell, plan.width, columns)[1]
-                forward = stroke.end_x >= stroke.start_x
-                for row in range(first_row, last_row + 1):
-                    if forward:
-                        strokes.append(Stroke(first_col, row, last_col, row))
-                    else:
-                        strokes.append(Stroke(last_col, row, first_col, row))
-                    covered += last_col - first_col + 1
-                continue
-            # Diagonal: every cell along it, as its own block of rows.
-            steps = max(abs(stroke.end_x - stroke.start_x), abs(stroke.end_y - stroke.start_y))
-            for step in range(steps + 1):
-                cx = round(stroke.start_x + (stroke.end_x - stroke.start_x) * step / steps)
-                cy = round(stroke.start_y + (stroke.end_y - stroke.start_y) * step / steps)
-                c0, c1 = cell_span(cx, plan.width, columns)
-                r0, r1 = cell_span(cy, plan.height, rows)
-                for row in range(r0, r1 + 1):
-                    strokes.append(Stroke(c0, row, c1, row))
-                    covered += c1 - c0 + 1
+        for origin, v, first, last in runs:
+            if v % 2:
+                strokes.append(Stroke(last, v, first, v))
+            else:
+                strokes.append(Stroke(first, v, last, v))
+            covered += last - first + 1
+            origins.append(origin)
+        painted += covered
         groups.append(
             ColorGroup(
                 color=group.color,
@@ -109,14 +160,30 @@ def nativize_plan(plan: PaintPlan, columns: int, rows: int) -> PaintPlan:
                 brush_diameter=1,
             )
         )
-    unpainted = columns * rows - _painted_texels(groups, columns, rows)
     native = PaintPlan(
         width=columns,
         height=rows,
         color_groups=tuple(groups),
-        unpainted_pixels=int(unpainted),
+        unpainted_pixels=int(columns * rows - painted),
     )
-    return native
+    return native, tuple(origins)
+
+
+def nativize_plan(plan: PaintPlan, columns: int, rows: int) -> PaintPlan:
+    """The same painting as texel-row strokes on a ``columns`` x ``rows`` sign."""
+
+    return nativize_with_origins(plan, columns, rows)[0]
+
+
+def stroke_index_map(plan: PaintPlan, native: PaintPlan) -> list[int]:
+    """For each native stroke, the index of the original stroke it came from."""
+
+    if native is plan:
+        return list(range(plan.stroke_count))
+    rebuilt, origins = nativize_with_origins(plan, native.width, native.height)
+    if rebuilt.stroke_count != native.stroke_count:
+        raise ValueError("The native plan was not laid out from this plan")
+    return list(origins)
 
 
 def omit_unreachable_texels(
@@ -175,8 +242,6 @@ def omit_unreachable_texels(
 
 
 def _painted_texels(groups: list[ColorGroup], columns: int, rows: int) -> int:
-    import numpy as np
-
     covered = np.zeros((rows, columns), dtype=np.bool_)
     for group in groups:
         for stroke in group.strokes:
@@ -185,46 +250,12 @@ def _painted_texels(groups: list[ColorGroup], columns: int, rows: int) -> int:
     return int(covered.sum())
 
 
-def stroke_index_map(plan: PaintPlan, native: PaintPlan) -> list[int]:
-    """For each native stroke, the index of the original stroke it came from."""
-
-    # Both plans keep group order and, within a group, stroke order; a
-    # native group's strokes are the original's expanded in sequence.
-    mapping: list[int] = []
-    original_index = 0
-    for group, native_group in zip(plan.color_groups, native.color_groups):
-        rows_per = _rows_per_stroke(plan, native, group)
-        for stroke, count in zip(group.strokes, rows_per):
-            mapping.extend([original_index] * count)
-            original_index += 1
-        assert len(native_group.strokes) == sum(rows_per)
-    return mapping
-
-
-def _rows_per_stroke(plan: PaintPlan, native: PaintPlan, group: ColorGroup) -> list[int]:
-    counts = []
-    for stroke in group.strokes:
-        top_cell, bottom_cell = band_rows(stroke, group.brush_diameter, plan.height)
-        first_row = cell_span(top_cell, plan.height, native.height)[0]
-        last_row = cell_span(bottom_cell, plan.height, native.height)[1]
-        if stroke.start_y == stroke.end_y or stroke.start_x == stroke.end_x:
-            counts.append(last_row - first_row + 1)
-        else:
-            steps = max(abs(stroke.end_x - stroke.start_x), abs(stroke.end_y - stroke.start_y))
-            total = 0
-            for step in range(steps + 1):
-                cy = round(stroke.start_y + (stroke.end_y - stroke.start_y) * step / steps)
-                r0, r1 = cell_span(cy, plan.height, native.height)
-                total += r1 - r0 + 1
-            counts.append(total)
-    return counts
-
-
 __all__ = [
     "band_rows",
     "cell_span",
     "is_native",
     "nativize_plan",
+    "nativize_with_origins",
     "omit_unreachable_texels",
     "stroke_index_map",
 ]

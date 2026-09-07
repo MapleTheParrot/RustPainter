@@ -90,8 +90,10 @@ from .texel_grid import (
     AIM_AUDIT_MAX_PITCH,
     GridProbePlan,
     TexelGridModel,
+    anchor_dot_texels,
     audit_cursor_map,
     find_quad_edges,
+    fit_export_anchor,
     locate_stamps,
     measure_grid,
     stamp_diff,
@@ -1250,15 +1252,26 @@ class Painter:
         return max(self._EXPORT_SETTLE_SECONDS, measured or 0.0)
 
     def _export_texture(
-        self, job: _Job, epoch: int, *, why: str, settle: float | None = None
+        self,
+        job: _Job,
+        epoch: int,
+        *,
+        why: str,
+        settle: float | None = None,
+        raw: bool = False,
     ) -> SignExport | None:
-        """Click Rust's download button and read the texture it writes, whole.
+        """Click Rust's download button and read the texture it writes.
 
-        The sign's texture at its own size, whatever the plan's resolution;
+        The texels of the job's grid, one to one: the export is the whole
+        texture, and a frame can hide a band of it (live, ten to twelve
+        texels on every side of the ornate XXL), so once the export anchor
+        has placed the grid in the texture the export is cut to the grid's
+        window.  ``raw`` returns the whole texture, for the anchor itself.
         :meth:`_export_sign` adds the plan-size check.  None when the button
-        is not calibrated, the lag probe found the export unusable on this
-        job, or no file appears after a few clicks.  ``settle`` overrides
-        how long the sign is left alone first.
+        is not calibrated, the anchor found the export unusable on this
+        job, no file appears after a few clicks, or the export is not the
+        texture the grid was placed in.  ``settle`` overrides how long the
+        sign is left alone first.
         """
 
         button = job.target.download_button
@@ -1302,7 +1315,22 @@ class Painter:
                 )
             if export is not None:
                 job.export_size = (export.columns, export.rows)
-                return export
+                grid = job.texel_grid
+                if raw or grid is None:
+                    return export
+                window = grid.export_window(export)
+                if window is None:
+                    LOGGER.warning(
+                        "The export is %dx%d but the sign's grid is placed in a "
+                        "%dx%d texture; it is not this sign's, so the screen is "
+                        "used for %s",
+                        export.columns,
+                        export.rows,
+                        *grid.texture_size,
+                        why,
+                    )
+                    return None
+                return window
             LOGGER.warning(
                 "No export appeared for %s (click %d of %d)",
                 why,
@@ -1764,10 +1792,6 @@ class Painter:
                     self._prepare_resumed_sign(job)
                 else:
                     self._calibrate_brush_for_plan(job)
-                # A resumed or sizing-off job adopts the profile's stored grid
-                # without stamping anything, so this is its first chance to
-                # find that the plan was made for a differently sized sign.
-                self._refuse_mismatched_plan(job, clear=False)
                 self._adopt_native_plan(job)
                 self._update_progress_state(
                     PainterState.RUNNING, "Painting", phase="paint"
@@ -2406,16 +2430,17 @@ class Painter:
                             stored.columns,
                             stored.rows,
                         )
-                self._refuse_mismatched_plan(job, clear=True)
-                self._adopt_native_plan(job)
-                # Rust's export counts every dropped press; the screen
-                # probes' two dozen dots cannot tell a clean timing from one
-                # that loses a stroke in a hundred (live, 2026-09-06: 24 of
-                # 24 dots landed at 24 ms / 8 ms, and the run then dropped
-                # 43 strokes of 3,210 - whole rows of the picture).  With a
-                # download button the timings are proved on hundreds of
-                # texels instead.
+                # Rust's export places the grid in the sign's texture and
+                # can re-count it, so it comes before the plan is laid out
+                # on the grid.  It also counts every dropped press; the
+                # screen probes' two dozen dots cannot tell a clean timing
+                # from one that loses a stroke in a hundred (live,
+                # 2026-09-06: 24 of 24 dots landed at 24 ms / 8 ms, and the
+                # run then dropped 43 strokes of 3,210 - whole rows of the
+                # picture).  With a download button the timings are proved
+                # on hundreds of texels instead.
                 self._probe_export_lag(job)
+                self._adopt_native_plan(job)
                 self._probe_press_timing_by_export(job)
                 if self._measured_press_hold_seconds is None:
                     self._probe_press_hold(job)
@@ -2542,16 +2567,18 @@ class Painter:
         self._measured_drag_rate = target.cached_drag_rate
         self._measured_detail_size = target.cached_detail_size
         self._measured_dab_sweep = target.cached_dab_sweep
-        self._adopt_native_plan(job)
-        self._validate_brush_reach(job.plan, target, settings, model)
         LOGGER.info(
             "Saved brush and %dx%d texel grid match the visible sign; skipping full probes",
             grid.columns,
             grid.rows,
         )
         # Not skipped: how far the export trails the painting changes with
-        # the server and the hour, and every audit of this job waits on it.
+        # the server and the hour, and every audit of this job waits on it;
+        # and the export places the grid in the texture before the plan is
+        # laid out on it.
         self._probe_export_lag(job)
+        self._adopt_native_plan(job)
+        self._validate_brush_reach(job.plan, target, settings, model)
         self._clear_canvas(job)
         return True
 
@@ -3424,15 +3451,17 @@ class Painter:
     def _adopt_native_plan(self, job: _Job) -> None:
         """Execute the job's plan as one Size-1 stroke per texel row.
 
-        Any plan laid one-to-one on a measured grid goes down as texel rows
-        with the one-texel brush.  Every wider brush has a soft rim whose
-        partial coverage the export counts as unpainted: live on the XXL
-        sign, Size-3 bands left 30-47 thousand such texels for each interim
-        audit to refill, a quarter of the run's strokes, and the refills
-        themselves did not all stick.  A swept map lays the plan out on the
-        grid's own count; a staircase-measured grid keeps the plan's, which
-        the aim maps one-to-one when the two are within a texel or two.  A
-        coarser plan (a lower preset) is stretched and keeps its bands.
+        Every plan on a measured grid goes down as texel rows with the
+        one-texel brush, whatever resolution it was drawn at.  Every wider
+        brush has a soft rim whose partial coverage the export counts as
+        unpainted: live on the XXL sign, Size-3 bands left 30-47 thousand
+        such texels for each interim audit to refill, a quarter of the run's
+        strokes, and the refills themselves did not all stick; and a 512x257
+        plan painted with its 5-cell bands (2026-09-07) left 6,800 texels
+        bare and 8,000 half-covered along every band seam, which three
+        screen-read touch-ups could neither see nor fill.  A plan within a
+        texel or two of the grid keeps its own count, which the aim maps
+        one-to-one; any other is resampled onto the grid's texels.
 
         Idempotent, so every path to the artwork calls it; a resumed job's
         place is remapped from its plan's strokes to the rows.
@@ -3443,15 +3472,18 @@ class Painter:
             return
         self._find_unreachable_edges(job, grid)
         plan = job.plan
-        if grid.swept:
-            columns, rows = grid.columns, grid.rows
-        elif (
-            abs(plan.width - grid.columns) <= self._PLAN_GRID_SLOP_TEXELS
+        if (
+            not grid.swept
+            and abs(plan.width - grid.columns) <= self._PLAN_GRID_SLOP_TEXELS
             and abs(plan.height - grid.rows) <= self._PLAN_GRID_SLOP_TEXELS
         ):
+            # A texel or two off: one-to-one, not stretched (see _aiming).
             columns, rows = plan.width, plan.height
         else:
-            return
+            # Any other plan - a coarser preset, or one made for the texture
+            # the frame turned out to hide part of - is resampled onto the
+            # grid, every texel taking its cell's final colour.
+            columns, rows = grid.columns, grid.rows
         blocked = bool(job.unreachable_columns or job.unreachable_rows)
         if is_native(plan, columns, rows) and (not blocked or job.stroke_origins is not None):
             return
@@ -3579,100 +3611,8 @@ class Painter:
         )
 
     # A plan a texel or two off the measured grid is laid one-to-one on it
-    # (see _aiming); any wider disagreement stretches the plan to the grid.
+    # (see _aiming); any wider disagreement resamples the plan onto the grid.
     _PLAN_GRID_SLOP_TEXELS = 2
-    # Stretching only works when each cell is at least this many texels
-    # across, so the brush sized for the cell covers the texels between
-    # neighbouring cells.  Below it the one-cell brush is Rust's one-texel
-    # brush (Size 1.1 typed for a 1.04-texel cell, live) and the texels the
-    # cells skip stay bare: a 906x491 plan on a 1024x512 XXL left 21 texel
-    # rows unpainted in streaks across the whole picture, and the export
-    # verifier, seeing a plan of another size, could not repair them.
-    _STRETCH_MIN_TEXELS_PER_CELL = 1.2
-
-    def _plan_grid_mismatch(self, job: _Job) -> str | None:
-        """Why the plan cannot go down on the grid this job paints on, if not.
-
-        The plan and grid agree exactly when both come from the sign's own
-        texel count, and a coarser plan (a lower quality preset) stretches
-        cleanly because its brush covers whole texels.  What cannot be
-        painted is a plan that is nearly the grid's size and not quite: it
-        was made at a texel count this sign no longer has - a stored grid
-        that miscounted, since corrected, or a session planned before the
-        sign was measured - and neither one-to-one nor stretched does it
-        cover the texels.
-        """
-
-        grid = job.texel_grid
-        if grid is None or not grid.agrees_with(job.target.canvas):
-            return None
-        plan = job.plan
-        slop = self._PLAN_GRID_SLOP_TEXELS
-        if (
-            abs(plan.width - grid.columns) <= slop
-            and abs(plan.height - grid.rows) <= slop
-        ):
-            return None
-        floor = self._STRETCH_MIN_TEXELS_PER_CELL
-        fine_axes = [
-            name
-            for name, cells, texels in (
-                ("columns", plan.width, grid.columns),
-                ("rows", plan.height, grid.rows),
-            )
-            if abs(cells - texels) > slop and texels / cells < floor
-        ]
-        if not fine_axes:
-            return None
-        stored = job.target.texel_grid
-        if stored is not None and (stored.columns, stored.rows) == (plan.width, plan.height):
-            made_for = (
-                f"It was planned at the {plan.width}x{plan.height} texels an "
-                "earlier job counted on this sign, a count this measurement "
-                "has corrected."
-            )
-        else:
-            made_for = "It was planned for a sign of a different texel count."
-        painted = (
-            "nothing more was painted; the strokes already on the sign were "
-            "laid out stretched the same way"
-            if job.start_stroke > 0
-            else "no artwork was painted"
-        )
-        fix = (
-            "Re-plan the picture (Max quality picks the sign's own resolution), "
-            "clear the sign and start a fresh job."
-            if job.start_stroke > 0
-            else "Re-plan the picture (Max quality picks the sign's own "
-            "resolution) and start again."
-        )
-        return (
-            f"The plan is {plan.width}x{plan.height} cells but this sign has "
-            f"{grid.columns}x{grid.rows} texels; {painted}. Stretched to fit, "
-            f"its cells are {grid.columns / plan.width:.2f} x "
-            f"{grid.rows / plan.height:.2f} texels, and the one-texel brush "
-            f"leaves the {' and '.join(fine_axes)} in between bare. {made_for} {fix}"
-        )
-
-    def _refuse_mismatched_plan(self, job: _Job, *, clear: bool) -> None:
-        """Stop, before any artwork, a plan the grid cannot carry whole.
-
-        ``clear`` wipes the probe strokes a fresh job has stamped so far; a
-        resumed job's sign carries artwork and is left alone.
-        """
-
-        reason = self._plan_grid_mismatch(job)
-        if reason is None:
-            return
-        LOGGER.error("%s", reason)
-        if clear:
-            try:
-                self._clear_canvas(job, quiet=True)
-            except (_RetryAction, _AbortRequested):
-                raise
-            except Exception:
-                LOGGER.exception("The probe strokes could not be cleared")
-        raise RuntimeError(reason)
 
     @property
     def executed_plan(self) -> PaintPlan | None:
@@ -3704,26 +3644,37 @@ class Painter:
     _INTERIM_AUDIT_MAX_EXPORT_LAG_SECONDS = 60.0
 
     def _probe_export_lag(self, job: _Job) -> None:
-        """Measure how far Rust's export trails the painting on this sign.
+        """Place the grid in the sign's texture by Rust's export, and time the export.
 
-        The download button reads the server's copy of the texture, and the
-        client uploads its painting to the server in the background.  On a
-        320x256 sign the copy was complete three seconds after the last
-        stroke; on the XXL sign the same evening it showed one dot in four
-        hundred at every hold the timing probe tried while the screen showed
-        them all, and the dab probe reading the same export then refused the
-        job for a brush that lands every texel (live, 2026-09-06 22:25 -
-        that morning the same sign's exports had answered within three
-        seconds).  Reading the export before the upload has caught up also
-        re-syncs the client from the older copy, discarding the strokes it
-        lacked, so a short wait is not merely blind but destructive.
+        The export is the whole texture, texel-exact, and the grid is the
+        texels the sign shows - not always the same thing: the ornate XXL
+        frame hides ten to twelve texels of its 1024x512 texture on every
+        side (live, 2026-09-07: the export of a finished sign had never been
+        painted there), so grid texel (0, 0) is texture texel (10, 12), and
+        a job that read the export at the grid's own indices found none of
+        its dots, called the export lagging, and painted and verified blind.
+        A batch of Size-1 dots at known grid texels goes down on the cleared
+        sign and the export is read: the displacement most dots share with a
+        painted texel places the grid in the texture, and every later export
+        of the job is cut to that window.  Dots that do not all sit at one
+        displacement mean the grid was counted wrong (a ladder that locked
+        onto a wrong rung); the line through them says by how much, the grid
+        is laid again on the export's count, its aim audited again, and a
+        fresh batch must then come out exact.
 
-        A batch of dots goes down and the export is read after each wait in
-        turn until it shows them all; that wait is what every export of this
-        job then settles for.  An export that never shows them is not used
-        on this job: the probes read the screen, there are no interim
-        audits, and the verification reads the screen as it did before the
-        export existed.  The painting goes ahead either way.
+        The download button reads the server's copy of the texture, which
+        the client uploads in the background: on a 320x256 sign it was
+        complete three seconds after the last stroke, on the XXL one evening
+        it showed one dot in four hundred at every hold tried.  Reading the
+        export before the upload has caught up also re-syncs the client from
+        the older copy, discarding the strokes it lacked, so a short wait is
+        not merely blind but destructive.  The batch is read after each wait
+        in turn until the export shows it; that wait is what every export of
+        this job then settles for.  An export that never shows the dots, or
+        contradicts the re-counted grid again, is not used on this job: the
+        probes read the screen, there are no interim audits, and the
+        verification reads the screen as it did before the export existed.
+        The painting goes ahead either way.
         """
 
         settings = job.settings
@@ -3741,15 +3692,28 @@ class Painter:
             return
         box = target.brush_size_box
         dots = max(8, int(self._EXPORT_LAG_DOTS))
-        span_u = max(1, grid.columns - 8)
-        span_v = max(1, grid.rows - 8)
+        canvas = ScreenRect(
+            target.canvas.left,
+            target.canvas.top,
+            target.canvas.width,
+            target.canvas.height,
+        )
         self._update_progress_state(
             PainterState.RUNNING,
-            "Measuring how far Rust's export trails the painting",
+            "Placing the sign's grid in Rust's export and timing the export",
             phase="calibrate",
         )
+        previous: list[tuple[int, int]] | None = None
+        recounted = False
+        trial = 0
+        wait_index = 0
         try:
-            for trial, wait in enumerate(self._EXPORT_LAG_WAITS):
+            while wait_index < len(self._EXPORT_LAG_WAITS):
+                wait = self._EXPORT_LAG_WAITS[wait_index]
+                grid = job.texel_grid
+                assert grid is not None
+                texels = anchor_dot_texels(grid.columns, grid.rows, dots, trial)
+                trial += 1
                 epoch = self._pause_generation_value()
                 self._clear_canvas(job, quiet=True)
                 epoch = self._pause_generation_value()
@@ -3757,17 +3721,6 @@ class Painter:
                     self._write_brush_size(box, BRUSH_SIZE_MIN, settings, epoch)
                 self._select_color(
                     self._SWEEP_COLOR, target, settings, epoch, apply_correction=False
-                )
-                # Fresh texels every trial, so a dot an earlier trial's
-                # export was too early for cannot be mistaken for this one's.
-                texels = sorted(
-                    {
-                        (
-                            4 + (k * span_u) // dots,
-                            4 + ((k * 37 + trial * 29 + 11) % span_v),
-                        )
-                        for k in range(dots)
-                    }
                 )
                 for u, v in texels:
                     point = grid.aim_pixel(u, v)
@@ -3780,48 +3733,133 @@ class Painter:
                 if self._CAPTURE_SETTLE_SECONDS > 0:  # a simulated sign has no server
                     self._interruptible_sleep(wait, epoch=epoch, check_focus=True)
                 export = self._export_texture(
-                    job, epoch, why=f"the export lag probe after {wait:.0f} s", settle=0.0
+                    job,
+                    epoch,
+                    why=f"the export anchor after {wait:.0f} s",
+                    settle=0.0,
+                    raw=True,
                 )
                 if export is None:
                     job.export_usable = False
                     LOGGER.warning(
-                        "No export could be read for the lag probe; exports are "
+                        "No export could be read for the export anchor; exports are "
                         "not used on this job"
                     )
                     return
-                if (export.columns, export.rows) != (grid.columns, grid.rows):
-                    job.export_usable = False
-                    LOGGER.warning(
-                        "The export is %dx%d but the sign's grid is %dx%d; exports "
-                        "are not used on this job",
-                        export.columns,
-                        export.rows,
-                        grid.columns,
-                        grid.rows,
-                    )
-                    return
-                landed = sum(1 for u, v in texels if export.painted[v, u])
-                LOGGER.info(
-                    "Export lag probe: %d of %d dots in the export %.0f s after the "
-                    "last press",
-                    landed,
-                    len(texels),
-                    wait,
+                anchor = fit_export_anchor(
+                    texels,
+                    export.painted,
+                    grid_columns=grid.columns,
+                    grid_rows=grid.rows,
+                    previous_dots=previous,
                 )
-                if landed >= math.ceil(self._EXPORT_LAG_COMPLETE_FRACTION * len(texels)):
+                previous = texels
+                if anchor.exact:
+                    placed = grid.anchored_to(
+                        export.columns, export.rows, anchor.offset_x, anchor.offset_y
+                    )
+                    job.texel_grid = placed
+                    with self._condition:
+                        self._measured_texel_grid = placed
                     self._measured_export_lag_seconds = float(wait)
                     LOGGER.info(
                         "Rust's export shows this sign's painting %.0f s after the "
-                        "last stroke; every export of this job waits that long",
+                        "last stroke (%d of %d dots): the sign's %dx%d grid is "
+                        "columns %d-%d and rows %d-%d of its %dx%d texture, and "
+                        "every export of this job waits that long",
                         wait,
+                        anchor.matched,
+                        len(texels),
+                        placed.columns,
+                        placed.rows,
+                        placed.texture_offset_x,
+                        placed.texture_offset_x + placed.columns - 1,
+                        placed.texture_offset_y,
+                        placed.texture_offset_y + placed.rows - 1,
+                        export.columns,
+                        export.rows,
                     )
                     return
+                if anchor.fitted and not anchor.stale:
+                    if recounted:
+                        job.export_usable = False
+                        LOGGER.warning(
+                            "Rust's export still places the re-counted grid's dots "
+                            "off its lattice (%.4f and %.4f texture texels per grid "
+                            "texel); exports are not used on this job",
+                            anchor.slope_x,
+                            anchor.slope_y,
+                        )
+                        return
+                    recount = grid
+                    if not anchor.exact_x:
+                        recount = recount.reindexed(
+                            axis="x",
+                            intercept=anchor.intercept_x,
+                            slope=anchor.slope_x,
+                            canvas=canvas,
+                            texture_count=export.columns,
+                        )
+                    if not anchor.exact_y:
+                        recount = recount.reindexed(
+                            axis="y",
+                            intercept=anchor.intercept_y,
+                            slope=anchor.slope_y,
+                            canvas=canvas,
+                            texture_count=export.rows,
+                        )
+                    recount = recount.anchored_to(
+                        export.columns,
+                        export.rows,
+                        recount.texture_offset_x if not anchor.exact_x else anchor.offset_x,
+                        recount.texture_offset_y if not anchor.exact_y else anchor.offset_y,
+                    )
+                    LOGGER.warning(
+                        "Rust's export places the grid's dots %.4f and %.4f texture "
+                        "texels apart per grid texel: the grid was counted %dx%d "
+                        "but the sign shows %dx%d texels of its %dx%d texture "
+                        "(from column %d, row %d); laying the grid again on the "
+                        "export's count",
+                        anchor.slope_x,
+                        anchor.slope_y,
+                        grid.columns,
+                        grid.rows,
+                        recount.columns,
+                        recount.rows,
+                        export.columns,
+                        export.rows,
+                        recount.texture_offset_x,
+                        recount.texture_offset_y,
+                    )
+                    if min(recount.pitch_x, recount.pitch_y) < AIM_AUDIT_MAX_PITCH:
+                        self._update_progress_state(
+                            PainterState.RUNNING,
+                            "Auditing the cursor aim on the re-counted grid",
+                            phase="calibrate",
+                        )
+                        recount = audit_cursor_map(
+                            recount, self._grid_stamp_batch(job, canvas), canvas
+                        )
+                    job.texel_grid = recount
+                    with self._condition:
+                        self._measured_texel_grid = recount
+                    recounted = True
+                    continue  # the same wait, a fresh batch: it must come out exact
+                LOGGER.info(
+                    "Export lag probe: %d of %d dots in the export %.0f s after the "
+                    "last press%s",
+                    anchor.matched,
+                    len(texels),
+                    wait,
+                    " (it still shows the batch before)" if anchor.stale else "",
+                )
+                wait_index += 1
         except (_RetryAction, _AbortRequested):
             raise
         except Exception as exc:
             job.export_usable = False
             LOGGER.warning(
-                "The export lag probe could not run (%s); exports are not used on "
+                "The export anchor could not run (%s); exports are not used on "
                 "this job",
                 exc,
             )
@@ -3949,6 +3987,45 @@ class Painter:
             format_brush_size(BRUSH_SIZE_MIN),
         )
 
+    def _grid_stamp_batch(
+        self, job: _Job, canvas: ScreenRect
+    ) -> "Callable[[GridProbePlan], np.ndarray]":
+        """The grid probes' stamping hand: dab a batch of points, return the diff."""
+
+        import numpy as np  # noqa: F401  (the closure's return type)
+
+        target = job.target
+        settings = job.settings
+        park = self._park_point(target)
+        last_batch_color: RGBColor | None = None
+
+        def stamp_batch(plan: GridProbePlan) -> "np.ndarray":
+            nonlocal last_batch_color
+            batch_epoch = self._pause_generation_value()
+            before = self._capture_parked(canvas, park, batch_epoch)
+            color = self._probe_color_against(
+                before,
+                [(x - canvas.left, y - canvas.top) for x, y in plan.points],
+                skip=last_batch_color,
+            )
+            last_batch_color = color
+            self._select_color(color, target, settings, batch_epoch, apply_correction=False)
+            for x, y in plan.points:
+                # Round half-up, the same convention painting uses, so the
+                # cursor map is measured through the same rounding it will be
+                # used through - flooring here while painting rounds costs a
+                # systematic half pixel, a quarter texel on a fine sign.
+                point = (math.floor(x + 0.5), math.floor(y + 0.5))
+                point = (
+                    min(max(point[0], canvas.left), canvas.left + canvas.width - 1),
+                    min(max(point[1], canvas.top), canvas.top + canvas.height - 1),
+                )
+                self._screen_stroke(point, point, settings, batch_epoch)
+            after = self._capture_parked(canvas, park, batch_epoch)
+            return stamp_diff(before, after)
+
+        return stamp_batch
+
     def _measure_texel_grid(self, job: _Job) -> TexelGridModel:
         """Stamp the smallest brush around the sign and read its texel grid.
 
@@ -4021,32 +4098,7 @@ class Painter:
         except Exception as exc:
             LOGGER.info("The sign's edges could not be captured (%s)", exc)
 
-        last_batch_color: RGBColor | None = None
-
-        def stamp_batch(plan: GridProbePlan) -> np.ndarray:
-            nonlocal last_batch_color
-            batch_epoch = self._pause_generation_value()
-            before = self._capture_parked(canvas, park, batch_epoch)
-            color = self._probe_color_against(
-                before,
-                [(x - canvas.left, y - canvas.top) for x, y in plan.points],
-                skip=last_batch_color,
-            )
-            last_batch_color = color
-            self._select_color(color, target, settings, batch_epoch, apply_correction=False)
-            for x, y in plan.points:
-                # Round half-up, the same convention painting uses, so the
-                # cursor map is measured through the same rounding it will be
-                # used through - flooring here while painting rounds costs a
-                # systematic half pixel, a quarter texel on a fine sign.
-                point = (math.floor(x + 0.5), math.floor(y + 0.5))
-                point = (
-                    min(max(point[0], canvas.left), canvas.left + canvas.width - 1),
-                    min(max(point[1], canvas.top), canvas.top + canvas.height - 1),
-                )
-                self._screen_stroke(point, point, settings, batch_epoch)
-            after = self._capture_parked(canvas, park, batch_epoch)
-            return stamp_diff(before, after)
+        stamp_batch = self._grid_stamp_batch(job, canvas)
 
         model = target.brush_size_model
         stamp_hint = (
@@ -5316,10 +5368,10 @@ class Painter:
                 else:
                     scale_u = grid.columns / plan.width
                     scale_v = grid.rows / plan.height
-                    # A coarser plan than the sign resolves (a lower quality
-                    # preset): each cell covers whole texels and the brush is
-                    # sized to it.  A plan too close to the grid to stretch
-                    # was refused before this (see _plan_grid_mismatch).
+                    # A plan of another resolution than the grid.  Artwork
+                    # never gets here - _adopt_native_plan resamples every
+                    # such plan onto the grid's texels first - but a probe
+                    # asking where the plan's cells fall still can.
                     LOGGER.info(
                         "Plan is %dx%d on a measured grid of %dx%d: each cell "
                         "covers %.2f x %.2f texels",
@@ -6498,8 +6550,13 @@ class Painter:
         # the neighbours it was read from.
         cell_pixels = min(canvas.width / plan.width, canvas.height / plan.height)
         overshoot = self._detail_brush_overshoot(job)
-        exact = job.texel_grid is not None and job.texel_grid.swept and is_native(
-            plan, job.texel_grid.columns, job.texel_grid.rows
+        # Texel-exact: a map swept pixel by pixel, or a grid Rust's export
+        # placed in the texture with the export still answering - either
+        # reads every texel of a one-texel plan as the game holds it.
+        exact = (
+            job.texel_grid is not None
+            and (job.texel_grid.swept or (job.texel_grid.anchored and job.export_usable))
+            and is_native(plan, job.texel_grid.columns, job.texel_grid.rows)
         )
         recolor = exact or (
             cell_pixels >= RECOLOR_MIN_CELL_PIXELS

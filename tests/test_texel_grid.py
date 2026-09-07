@@ -464,3 +464,132 @@ def test_an_honest_ladder_is_left_alone_by_a_known_size() -> None:
     assert (grid.columns, grid.rows) == (320, 320)
     assert abs(grid.pitch_x - 4.4125) < 0.002
     _assert_aim_lands(sign, grid)
+
+
+# --------------------------------------------------------- export anchoring
+
+
+def _anchor_grid(columns: int, rows: int) -> "TexelGridModel":
+    from app.texel_grid import TexelGridModel
+
+    return TexelGridModel(
+        columns=columns,
+        rows=rows,
+        pitch_x=1785 / columns,
+        pitch_y=897 / rows,
+        origin_x=100.0,
+        origin_y=270.0,
+    )
+
+
+def test_export_anchor_places_a_right_count_by_its_offset_and_survives_drops() -> None:
+    """Live (ornate XXL): the frame hides ten columns and twelve rows of the
+    1024x512 texture, so grid texel (0, 0) is texture texel (10, 12)."""
+
+    import numpy as np
+
+    from app.texel_grid import anchor_dot_texels, fit_export_anchor
+
+    dots = anchor_dot_texels(1000, 489, 60, 0)
+    assert len(dots) == 60
+    assert len({u for u, _v in dots}) == 60 and len({v for _u, v in dots}) == 60
+    painted = np.zeros((512, 1024), dtype=bool)
+    for u, v in dots[3:]:  # three presses the game dropped
+        painted[v + 12, u + 10] = True
+    painted[100, 100] = painted[200, 300] = True  # two stray texels
+    anchor = fit_export_anchor(dots, painted, grid_columns=1000, grid_rows=489)
+    assert anchor.exact and anchor.fitted and not anchor.stale
+    assert (anchor.offset_x, anchor.offset_y) == (10, 12)
+    assert anchor.matched == 57 and anchor.found == 59
+
+    grid = _anchor_grid(1000, 489).anchored_to(1024, 512, 10, 12)
+    assert grid.anchored and grid.texture_size == (1024, 512)
+    from app.texel_grid import TexelGridModel
+
+    assert TexelGridModel.from_dict(grid.to_dict()) == grid
+
+
+def test_export_anchor_tells_a_lagging_export_from_a_miscounted_grid() -> None:
+    import numpy as np
+
+    from app.texel_grid import anchor_dot_texels, fit_export_anchor
+
+    dots = anchor_dot_texels(1000, 489, 60, 1)
+    previous = anchor_dot_texels(1000, 489, 60, 0)
+    # Too few dots yet: not caught up, nothing to place by.
+    painted = np.zeros((512, 1024), dtype=bool)
+    for u, v in dots[:20]:
+        painted[v + 12, u + 10] = True
+    anchor = fit_export_anchor(dots, painted, grid_columns=1000, grid_rows=489)
+    assert not anchor.exact and not anchor.fitted and anchor.found == 20
+    # The batch before, whole: stale.
+    painted = np.zeros((512, 1024), dtype=bool)
+    for u, v in previous:
+        painted[v + 12, u + 10] = True
+    anchor = fit_export_anchor(
+        dots, painted, grid_columns=1000, grid_rows=489, previous_dots=previous
+    )
+    assert anchor.stale and not anchor.exact
+
+
+def test_export_anchor_recounts_a_grid_squeezed_onto_the_visible_sign() -> None:
+    """Live (ornate XXL, 2026-09-07): the texture's 1024x512 was forced onto
+    the visible 1000x489 texels, so dots aimed by the grid landed 0.977 and
+    0.955 texture texels apart per grid texel.  The fit says so, the grid is
+    laid again on the export's count, and a fresh batch then comes out exact."""
+
+    import numpy as np
+    from types import SimpleNamespace
+
+    from app.texel_grid import anchor_dot_texels, fit_export_anchor
+
+    canvas = SimpleNamespace(left=100, top=270, width=1785, height=897)
+
+    def land(x: float, y: float) -> tuple[int, int]:
+        return (
+            int(np.floor(10 + (x - 100) * 1000 / 1785)),
+            int(np.floor(12 + (y - 270) * 489 / 897)),
+        )
+
+    grid = _anchor_grid(1024, 512)
+    dots = anchor_dot_texels(grid.columns, grid.rows, 60, 0)
+    painted = np.zeros((512, 1024), dtype=bool)
+    for u, v in dots:
+        tu, tv = land(*grid.aim_pixel(u, v))
+        painted[tv, tu] = True
+    anchor = fit_export_anchor(dots, painted, grid_columns=grid.columns, grid_rows=grid.rows)
+    assert anchor.fitted and not anchor.exact and not anchor.stale
+    assert anchor.slope_x == pytest.approx(1000 / 1024, abs=0.001)
+    assert anchor.slope_y == pytest.approx(489 / 512, abs=0.001)
+
+    recount = grid.reindexed(
+        axis="x", intercept=anchor.intercept_x, slope=anchor.slope_x, canvas=canvas, texture_count=1024
+    ).reindexed(
+        axis="y", intercept=anchor.intercept_y, slope=anchor.slope_y, canvas=canvas, texture_count=512
+    )
+    assert (recount.columns, recount.rows) == (1000, 489)
+    assert (recount.texture_offset_x, recount.texture_offset_y) == (10, 12)
+    assert recount.anchored
+    assert recount.pitch_x == pytest.approx(1.785, abs=0.002)
+    assert recount.pitch_y == pytest.approx(897 / 489, abs=0.002)
+
+    again = anchor_dot_texels(recount.columns, recount.rows, 60, 1)
+    painted = np.zeros((512, 1024), dtype=bool)
+    for u, v in again:
+        tu, tv = land(*recount.aim_pixel(u, v))
+        painted[tv, tu] = True
+    anchor = fit_export_anchor(again, painted, grid_columns=recount.columns, grid_rows=recount.rows)
+    assert anchor.exact and anchor.matched == 60
+    assert (anchor.offset_x, anchor.offset_y) == (10, 12)
+
+
+def test_a_short_self_consistent_count_is_a_hidden_band_not_a_miscount() -> None:
+    """The ladder read 999 columns of 1.783 px where the texture has 1024; the
+    staircase's coarse pitch agreed, so the count stands (the frame hides the
+    rest) instead of the texture's count being squeezed onto the sign."""
+
+    from app.texel_grid import _HIDDEN_BAND_PITCH_TOLERANCE, _KNOWN_COUNT_TOLERANCE
+
+    assert abs(1.7830 / 1.824 - 1.0) <= _HIDDEN_BAND_PITCH_TOLERANCE
+    assert abs(1.963 / 1.82 - 1.0) > _HIDDEN_BAND_PITCH_TOLERANCE  # a rung miscounted at the foot
+    assert 999 >= (1.0 - _KNOWN_COUNT_TOLERANCE) * 1024

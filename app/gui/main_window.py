@@ -5546,6 +5546,10 @@ class MainWindow(QMainWindow):
         from app.brush_calibration import SIGN_TEXTURE_SIZES
 
         columns, rows = grid.columns, grid.rows
+        if getattr(grid, "anchored", False):
+            # Placed in the texture by Rust's export: the count is exact,
+            # and short of the table where the frame hides texels.
+            return columns, rows
         for width, height in SIGN_TEXTURE_SIZES:
             if abs(columns - width) <= 5 and abs(rows - height) <= 5:
                 return width, height
@@ -5568,7 +5572,11 @@ class MainWindow(QMainWindow):
         the wrong sign).  With no catalogued size, the grid is all there is.
         """
 
-        if catalog_size is None or grid.swept:
+        if catalog_size is None or grid.swept or getattr(grid, "anchored", False):
+            # A grid Rust's export has placed in the texture counts the
+            # texels the sign actually shows - fewer than the catalogue's
+            # where the frame hides a band (1000x489 of the ornate XXL's
+            # 1024x512, live) - and that is the resolution to plan at.
             return True
         return self._snapped_grid_count(grid) == tuple(catalog_size)
 
