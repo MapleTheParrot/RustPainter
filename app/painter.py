@@ -7179,7 +7179,14 @@ class Painter:
         modifier left down would turn the next stroke's drag into a line.
         """
 
-        hold = self._press_hold_seconds(settings)
+        # A whole frame at each end, never the probed dab hold: the game has
+        # to sample the button down at the start point and again at the far
+        # end, and a sub-frame press is sampled as a click at one end or as
+        # nothing.  Live (2026-09-06): 158 of 158 texels at a 24 ms hold
+        # with one line in fifty still lost across a run, 0 of 158 once the
+        # export timing probe proved 12 ms for dabs.  A line paints thirty
+        # texels and more in one stroke, so the frame costs nothing.
+        hold = self._drag_dwell_seconds(settings)
         lead = (
             self._SHIFT_LINE_MODIFIER_LEAD_SECONDS
             if self.input.emits_real_input

@@ -2031,3 +2031,25 @@ def test_frame_covered_edge_texels_are_left_out_of_the_plan() -> None:
     painter._find_unreachable_edges(open_job, roomy)  # type: ignore[arg-type]
     assert open_job.unreachable_columns == ()
     assert open_job.unreachable_rows == ()
+
+
+def test_a_shift_line_holds_each_end_a_frame_whatever_the_dab_hold_proved() -> None:
+    """Live (2026-09-06): the export timing probe proved a 12 ms dab hold,
+    the line stroke borrowed it, and the line probe then painted 0 of 158
+    texels - the game never sampled the button down at the start.  A Shift
+    line's press and release dwell the frame a drag does."""
+
+    controller = MockInputController()
+    controller.emits_real_input = False  # type: ignore[misc]
+    painter = Painter(controller)
+    painter._measured_press_hold_seconds = 0.012
+    settings = _settings(mouse_down_duration_seconds=0.07, measure_press_hold=True)
+    assert painter._press_hold_seconds(settings) == pytest.approx(0.012)
+
+    sleeps: list[float] = []
+    painter._interruptible_sleep = lambda seconds, **_kw: sleeps.append(seconds)  # type: ignore[method-assign]
+    painter._line_stroke((100, 100), (400, 100), settings, 0)
+
+    assert len(sleeps) == 2, sleeps  # press held at the start, then at the end
+    assert all(hold == pytest.approx(0.07) for hold in sleeps), sleeps
+    assert not controller.held_buttons and not controller.held_keys
