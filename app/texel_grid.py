@@ -1661,7 +1661,7 @@ EXPORT_ANCHOR_MATCH_FRACTION = 0.9
 EXPORT_ANCHOR_FOUND_FRACTION = 0.5
 # The share of the dots a slope fit must pair before it is believed to have
 # measured the count (a fit through a few chance coincidences is not).
-EXPORT_ANCHOR_FIT_FRACTION = 0.8
+EXPORT_ANCHOR_FIT_FRACTION = 0.7
 
 
 def _offset_votes(
@@ -1737,43 +1737,25 @@ def fit_export_anchor(
             len(dots), found, matched, offset[0], offset[1],
             1.0, float(offset[0]), 1.0, float(offset[1]), False, False, stale,
         )
-    # The dots are not all at one offset: the count is off.  Each axis
-    # offers the lines most dots line up under on its own; the pair of
-    # lines under which most dots have a texel in *both* coordinates wins.
-    # One axis alone cannot tell the right pairing from one shifted by a
-    # dot (dots spaced evenly along it pair with their neighbours' texels
-    # just as well); the other axis' stagger settles it.
+    # The dots are not all at one offset: the count is off.  Two dots far
+    # apart, each paired with one of the painted texels near where the
+    # offset would put it, fix both axes' lines; the pair of pairings most
+    # dots follow (a texel within reach in both coordinates) wins, and a
+    # least-squares line through its dots is the answer.  One axis alone
+    # cannot tell the right pairing from one shifted by a dot (dots spaced
+    # evenly along it pair with their neighbours' texels just as well);
+    # scoring both coordinates together settles it.
     us = np.asarray([u for u, _v in dots], dtype=np.float64)
     vs = np.asarray([v for _u, v in dots], dtype=np.float64)
     tus = points[:, 0].astype(np.float64)
     tvs = points[:, 1].astype(np.float64)
-    best: tuple[int, float, float, float, float, float] | None = None
-    for ax_, bx_ in _axis_candidates(us, tus):
-        for ay_, by_ in _axis_candidates(vs, tvs):
-            paired_dots = _paired_in_both(us, vs, tus, tvs, ax_, bx_, ay_, by_)
-            count = int(paired_dots.sum())
-            key = (count, -(abs(bx_ - 1.0) + abs(by_ - 1.0)))
-            if best is None or key > (best[0], -best[1]):
-                best = (count, abs(bx_ - 1.0) + abs(by_ - 1.0), ax_, bx_, ay_, by_)
-    if best is None:
+    fit = _fit_anchor_lines(us, vs, tus, tvs, offset)
+    if fit is None:
         return ExportAnchor(
             len(dots), found, matched, offset[0], offset[1],
             1.0, float(offset[0]), 1.0, float(offset[1]), False, False, stale,
         )
-    ax, bx, ay, by = best[2], best[3], best[4], best[5]
-    # Refine both lines on the dots paired in both coordinates.
-    for _ in range(2):
-        paired_dots = _paired_in_both(us, vs, tus, tvs, ax, bx, ay, by)
-        if paired_dots.sum() < 3:
-            break
-        nearest = _nearest_points(us, vs, tus, tvs, ax, bx, ay, by)
-        x_u, y_u = us[paired_dots], tus[nearest[paired_dots]]
-        x_v, y_v = vs[paired_dots], tvs[nearest[paired_dots]]
-        if float(np.ptp(x_u)) < 1e-9 or float(np.ptp(x_v)) < 1e-9:
-            break
-        bx, ax = (float(c) for c in np.polyfit(x_u, y_u, 1))
-        by, ay = (float(c) for c in np.polyfit(x_v, y_v, 1))
-    paired_count = int(_paired_in_both(us, vs, tus, tvs, ax, bx, ay, by).sum())
+    ax, bx, ay, by, paired_count = fit
     fitted = paired_count >= math.ceil(EXPORT_ANCHOR_FIT_FRACTION * len(dots))
     if not fitted:
         return ExportAnchor(
@@ -1790,64 +1772,25 @@ def fit_export_anchor(
     )
 
 
-# Slopes (texture texels per grid texel) the anchor fit considers - a
-# thousandth apart, so the line through a right slope's dots drifts under a
-# texel across a thousand of them - and how close a painted texel must sit
-# to a dot's fitted place to count for it.
-_ANCHOR_SLOPES = np.linspace(0.8, 1.2, 401)
-_ANCHOR_INLIER_TEXELS = 0.6
-_ANCHOR_CANDIDATES_PER_AXIS = 6
+# How far (in texels, either coordinate) a painted texel may sit from a
+# dot's fitted place and still be that dot: the aim audit leaves a dot at
+# most a texel off, and the fit itself is good to a fraction.
+_ANCHOR_INLIER_TEXELS = 1.5
+# How far the count may be off, as texture texels per grid texel, for the
+# fit to consider it - a ladder that miscounts by more is caught by the
+# texture-size check - and how far from a dot's own place its texel is
+# looked for: a frame's hidden band plus that much drift across the sign.
+_ANCHOR_MAX_SLOPE_ERROR = 0.06
+_ANCHOR_SEARCH_TEXELS = 128
+_ANCHOR_PAIR_DOTS = 8
 
 
-def _axis_candidates(
-    dots: np.ndarray, texels: np.ndarray, keep: int = _ANCHOR_CANDIDATES_PER_AXIS
-) -> list[tuple[float, float]]:
-    """Lines ``texel = intercept + slope * dot`` most dots line up under, one axis.
+def _paired_in_both(us, vs, tus, tvs, ax, bx, ay, by, tolerance=_ANCHOR_INLIER_TEXELS) -> np.ndarray:
+    """Which dots have a painted texel within reach in both coordinates."""
 
-    For every candidate slope the intercept most dot-texel pairs agree on
-    (to half a texel) is found and its dots counted; the ``keep`` distinct
-    best lines, each refined by least squares through its pairs, come back
-    as ``(intercept, slope)``, best first.
-    """
-
-    if dots.size == 0 or texels.size == 0:
-        return []
-    scored: list[tuple[int, float, float, float]] = []  # count, |slope-1|, slope, intercept
-    for slope in _ANCHOR_SLOPES:
-        residual = texels[None, :] - slope * dots[:, None]
-        bins = np.round(residual * 2.0) / 2.0
-        values, counts = np.unique(bins, return_counts=True)
-        candidate = float(values[int(np.argmax(counts))])
-        near = np.abs(residual - candidate) <= _ANCHOR_INLIER_TEXELS
-        count = int(near.any(axis=1).sum())
-        if count >= 3:
-            scored.append((count, abs(float(slope) - 1.0), float(slope), candidate))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    lines: list[tuple[float, float]] = []
-    for count, _distance, slope, intercept in scored:
-        if len(lines) >= keep:
-            break
-        centre = float(np.mean(dots))
-        if any(
-            abs((intercept + slope * centre) - (a + b * centre)) <= 1.0
-            and abs(slope - b) <= 0.01
-            for a, b in lines
-        ):
-            continue
-        for _ in range(2):
-            residual = texels[None, :] - (intercept + slope * dots[:, None])
-            rows_with = (np.abs(residual) <= _ANCHOR_INLIER_TEXELS).any(axis=1)
-            if rows_with.sum() < 3:
-                break
-            nearest = np.argmin(np.abs(residual), axis=1)
-            x = dots[rows_with]
-            y = texels[nearest[rows_with]]
-            if float(np.ptp(x)) < 1e-9:
-                break
-            fitted_slope, fitted_intercept = np.polyfit(x, y, 1)
-            slope, intercept = float(fitted_slope), float(fitted_intercept)
-        lines.append((intercept, slope))
-    return lines
+    du = tus[None, :] - (ax + bx * us[:, None])
+    dv = tvs[None, :] - (ay + by * vs[:, None])
+    return (np.maximum(np.abs(du), np.abs(dv)) <= tolerance).any(axis=1)
 
 
 def _nearest_points(us, vs, tus, tvs, ax, bx, ay, by) -> np.ndarray:
@@ -1858,12 +1801,70 @@ def _nearest_points(us, vs, tus, tvs, ax, bx, ay, by) -> np.ndarray:
     return np.argmin(np.maximum(np.abs(du), np.abs(dv)), axis=1)
 
 
-def _paired_in_both(us, vs, tus, tvs, ax, bx, ay, by) -> np.ndarray:
-    """Which dots have a painted texel within reach in both coordinates."""
+def _fit_anchor_lines(
+    us: np.ndarray,
+    vs: np.ndarray,
+    tus: np.ndarray,
+    tvs: np.ndarray,
+    offset: tuple[int, int],
+) -> tuple[float, float, float, float, int] | None:
+    """Lines ``texel = a + b * dot`` for both axes, through the most dots.
 
-    du = tus[None, :] - (ax + bx * us[:, None])
-    dv = tvs[None, :] - (ay + by * vs[:, None])
-    return (np.maximum(np.abs(du), np.abs(dv)) <= _ANCHOR_INLIER_TEXELS).any(axis=1)
+    Hypotheses come from pairs of dots at opposite ends of the sign, each
+    paired with a painted texel near where ``offset`` would put it; the
+    hypothesis most dots follow is refined by least squares through the
+    texels nearest its dots.  Returns ``(ax, bx, ay, by, paired)`` or None
+    when no line pairs three dots.
+    """
+
+    count = us.size
+    if count < 3 or tus.size == 0:
+        return None
+    # The offset the vote found is not to be leaned on here: with the count
+    # off, dots spaced evenly pair with other dots' texels at a constant
+    # shift and can outvote the truth.  A dot's texel is looked for within
+    # a generous window of the dot's own place instead.
+    near_u = np.abs(tus[None, :] - us[:, None]) <= _ANCHOR_SEARCH_TEXELS
+    near_v = np.abs(tvs[None, :] - vs[:, None]) <= _ANCHOR_SEARCH_TEXELS
+    candidates = [np.flatnonzero(near_u[i] & near_v[i]) for i in range(count)]
+    order = np.argsort(us + vs * (us.max() - us.min() + 1) / max(1.0, vs.max() - vs.min() + 1))
+    low = [i for i in order[:_ANCHOR_PAIR_DOTS] if candidates[i].size]
+    high = [i for i in order[-_ANCHOR_PAIR_DOTS:] if candidates[i].size]
+    best: tuple[int, float, tuple[float, float, float, float]] | None = None
+    for i in low:
+        for j in high:
+            span_u = us[j] - us[i]
+            span_v = vs[j] - vs[i]
+            if abs(span_u) < 1e-9 or abs(span_v) < 1e-9:
+                continue
+            for ci in candidates[i]:
+                for cj in candidates[j]:
+                    bx = (tus[cj] - tus[ci]) / span_u
+                    by = (tvs[cj] - tvs[ci]) / span_v
+                    if abs(bx - 1.0) > _ANCHOR_MAX_SLOPE_ERROR or abs(by - 1.0) > _ANCHOR_MAX_SLOPE_ERROR:
+                        continue
+                    ax = tus[ci] - bx * us[i]
+                    ay = tvs[ci] - by * vs[i]
+                    paired = int(_paired_in_both(us, vs, tus, tvs, ax, bx, ay, by).sum())
+                    distance = abs(bx - 1.0) + abs(by - 1.0)
+                    if best is None or (paired, -distance) > (best[0], -best[1]):
+                        best = (paired, distance, (ax, bx, ay, by))
+    if best is None or best[0] < 3:
+        return None
+    ax, bx, ay, by = best[2]
+    for _ in range(3):
+        paired = _paired_in_both(us, vs, tus, tvs, ax, bx, ay, by)
+        if paired.sum() < 3:
+            break
+        nearest = _nearest_points(us, vs, tus, tvs, ax, bx, ay, by)
+        x_u, y_u = us[paired], tus[nearest[paired]]
+        x_v, y_v = vs[paired], tvs[nearest[paired]]
+        if float(np.ptp(x_u)) < 1e-9 or float(np.ptp(x_v)) < 1e-9:
+            break
+        bx, ax = (float(c) for c in np.polyfit(x_u, y_u, 1))
+        by, ay = (float(c) for c in np.polyfit(x_v, y_v, 1))
+    paired_count = int(_paired_in_both(us, vs, tus, tvs, ax, bx, ay, by).sum())
+    return float(ax), float(bx), float(ay), float(by), paired_count
 
 
 def anchor_dot_texels(columns: int, rows: int, dots: int, trial: int) -> list[tuple[int, int]]:

@@ -756,6 +756,9 @@ class _Job:
     # probe found it never catching up with the painting (see
     # _probe_export_lag), after which nothing on the job clicks download.
     export_usable: bool = True
+    # The sign quad's left, top, right and bottom in absolute screen pixels,
+    # when a capture found them: the paintable extent, inside the frame.
+    sign_edges: tuple[float | None, float | None, float | None, float | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3791,13 +3794,20 @@ class Painter:
                             anchor.slope_y,
                         )
                         return
+                    # The texels the re-counted grid covers are those whose
+                    # centres fall inside the sign quad - the paintable
+                    # extent inside the frame - when a capture found its
+                    # edges, else inside the extent the edge stamps gave the
+                    # grid.  The hand-dragged rectangle is wider than either
+                    # and would add frame-covered texels no press can reach.
+                    visible = self._visible_extent(job, grid)
                     recount = grid
                     if not anchor.exact_x:
                         recount = recount.reindexed(
                             axis="x",
                             intercept=anchor.intercept_x,
                             slope=anchor.slope_x,
-                            canvas=canvas,
+                            canvas=visible,
                             texture_count=export.columns,
                         )
                     if not anchor.exact_y:
@@ -3805,7 +3815,7 @@ class Painter:
                             axis="y",
                             intercept=anchor.intercept_y,
                             slope=anchor.slope_y,
-                            canvas=canvas,
+                            canvas=visible,
                             texture_count=export.rows,
                         )
                     recount = recount.anchored_to(
@@ -3847,12 +3857,22 @@ class Painter:
                     continue  # the same wait, a fresh batch: it must come out exact
                 LOGGER.info(
                     "Export lag probe: %d of %d dots in the export %.0f s after the "
-                    "last press%s",
+                    "last press (%d painted texels in it; best offset %d, %d; fit "
+                    "%s, slopes %.4f and %.4f, intercepts %.2f and %.2f)%s",
                     anchor.matched,
                     len(texels),
                     wait,
+                    anchor.found,
+                    anchor.offset_x,
+                    anchor.offset_y,
+                    "paired enough dots" if anchor.fitted else "paired too few dots",
+                    anchor.slope_x,
+                    anchor.slope_y,
+                    anchor.intercept_x,
+                    anchor.intercept_y,
                     " (it still shows the batch before)" if anchor.stale else "",
                 )
+                self._keep_anchor_export(job, export, trial)
                 wait_index += 1
         except (_RetryAction, _AbortRequested):
             raise
@@ -3872,6 +3892,48 @@ class Painter:
             "reads the screen.  The painting goes ahead.",
             self._EXPORT_LAG_WAITS[-1],
         )
+
+    @staticmethod
+    def _visible_extent(job: _Job, grid: TexelGridModel) -> Any:
+        """The paintable extent of the sign in screen pixels: quad edges, else the grid's."""
+
+        rect = grid.registered_rect()
+        edges = job.sign_edges
+        if edges is None:
+            return rect
+        left = rect.left if edges[0] is None else float(edges[0])
+        top = rect.top if edges[1] is None else float(edges[1])
+        right = rect.left + rect.width if edges[2] is None else float(edges[2])
+        bottom = rect.top + rect.height if edges[3] is None else float(edges[3])
+        if right - left < grid.pitch_x * 2 or bottom - top < grid.pitch_y * 2:
+            return rect
+        return SimpleNamespace(left=left, top=top, width=right - left, height=bottom - top)
+
+    def _keep_anchor_export(self, job: _Job, export: SignExport, trial: int) -> None:
+        """File an anchor export that did not place the grid, for the post-mortem."""
+
+        directory = self._export_keep_directory
+        if directory is None:
+            return
+        try:
+            import json
+
+            import numpy as np
+            from PIL import Image
+
+            directory = Path(directory)
+            directory.mkdir(parents=True, exist_ok=True)
+            rgba = np.zeros((export.rows, export.columns, 4), dtype=np.uint8)
+            rgba[:, :, :3] = np.clip(export.rgb, 0, 255).astype(np.uint8)
+            rgba[:, :, 3] = np.where(export.painted, 255, 0).astype(np.uint8)
+            Image.fromarray(rgba, "RGBA").save(directory / f"anchor_export_{trial}.png")
+            grid = job.texel_grid
+            if grid is not None:
+                (directory / f"anchor_grid_{trial}.json").write_text(
+                    json.dumps(grid.to_dict()), encoding="utf-8"
+                )
+        except Exception:
+            LOGGER.exception("The anchor export could not be filed")
 
     def _probe_press_timing_by_export(self, job: _Job) -> None:
         """Prove the press hold and stroke gap on this sign, texel-exactly.
@@ -4084,6 +4146,7 @@ class Painter:
                 None if found[2] is None else found[2] + wide.left,
                 None if found[3] is None else found[3] + wide.top,
             )
+            job.sign_edges = edges
             LOGGER.info(
                 "Sign quad edges: left %s, top %s, right %s, bottom %s (rectangle "
                 "%d, %d, %d, %d)",
