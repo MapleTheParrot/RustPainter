@@ -2011,11 +2011,15 @@ def test_a_plan_nearly_the_signs_size_is_resampled_onto_its_texels() -> None:
     assert set(sign.painted) == expected
 
 
-def test_a_resumed_session_planned_at_another_texel_count_is_refused() -> None:
+def test_a_resumed_session_planned_at_another_texel_count_carries_on_resampled() -> None:
     """The same stale plan reopened from its session: the resumed job adopts
-    the profile's stored grid without stamping anything, finds the plan was
-    not made for it, and stops before adding a stroke to a sign that is
-    already wrong - rather than stretching the rest of the plan over it."""
+    the profile's stored grid without stamping anything, lays the plan out on
+    the grid's texels, and carries on from its place - the sign is neither
+    cleared nor re-probed, and the rest of the picture goes down as texel
+    rows rather than stretched bands."""
+
+    from app.native_plan import nativize_with_origins
+    from app.verification import plan_layers
 
     sign_kwargs = dict(
         columns=128,
@@ -2041,15 +2045,26 @@ def test_a_resumed_session_planned_at_another_texel_count_is_refused() -> None:
         ),
     )
 
-    assert painter.start(plan, profile, _settings(), start_stroke=2)
+    assert painter.start(plan, profile, _settings(verify_passes=0), start_stroke=2)
     assert painter.wait(30.0)
-    assert painter.state is PainterState.ERROR, painter.state_reason
-    reason = painter.state_reason or ""
-    assert "113x61" in reason and "128x64" in reason
-    assert "nothing more was painted" in reason
-    assert "fresh job" in reason
+    assert painter.state is PainterState.COMPLETED, painter.state_reason
+    native, origins = nativize_with_origins(plan, 128, 64)
+    indices, _under, _palette = plan_layers(native)
+    remaining = {
+        (min(s.start_x, s.end_x) + k, s.start_y)
+        for group in native.color_groups
+        for s in group.strokes
+        for k in range(abs(s.end_x - s.start_x) + 1)
+    }
+    # Only the strokes from the resumed place on (the red ones) were painted.
+    red = {
+        (min(s.start_x, s.end_x) + k, s.start_y)
+        for s in native.color_groups[1].strokes
+        for k in range(abs(s.end_x - s.start_x) + 1)
+    }
     sign.capture(profile.canvas)
-    assert set(sign.painted) == set()
+    assert set(sign.painted) == red
+    assert red and red <= remaining
     # Neither the clear control nor the Size field was touched on the
     # half-painted sign.
     positions = []
