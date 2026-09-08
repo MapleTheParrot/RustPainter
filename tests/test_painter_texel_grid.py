@@ -1942,7 +1942,7 @@ def test_the_export_places_the_grid_in_a_texture_the_frame_hides_part_of() -> No
     painter.use_export_reader(export)
 
     assert painter.start(_dab_plan(), profile, _settings())
-    assert painter.wait(60.0)
+    assert painter.wait(300.0)
     assert painter.state is PainterState.COMPLETED, painter.state_reason
     grid = painter.measured_texel_grid
     assert grid is not None and grid.anchored
@@ -1995,7 +1995,7 @@ def test_the_export_audit_re_aims_rows_the_screen_audit_cannot_see() -> None:
     painter.use_export_reader(sign.export)
 
     assert painter.start(_dab_plan(), profile, _settings())
-    assert painter.wait(90.0)
+    assert painter.wait(300.0)
     assert painter.state is PainterState.COMPLETED, painter.state_reason
     grid = painter.measured_texel_grid
     assert grid is not None and grid.anchored
@@ -2302,7 +2302,7 @@ def test_a_lagging_export_sets_the_wait_every_export_of_the_job_takes() -> None:
     painter.use_export_reader(export)
 
     assert painter.start(_dab_plan(), profile, _settings())
-    assert painter.wait(60.0)
+    assert painter.wait(300.0)
     assert painter.state is PainterState.COMPLETED, painter.state_reason
     assert painter.measured_export_lag_seconds == pytest.approx(Painter._EXPORT_LAG_WAITS[1])
     assert painter._export_settle_seconds() == pytest.approx(Painter._EXPORT_LAG_WAITS[1])

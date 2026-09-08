@@ -3939,10 +3939,44 @@ class Painter:
         def read_export(why: str) -> SignExport | None:
             return self._export_texture(job, self._pause_generation_value(), why=why)
 
-        audited = audit_cursor_map_by_export(grid, dab_batch, read_export)
-        job.texel_grid = audited
+        audit = audit_cursor_map_by_export(grid, dab_batch, read_export)
+        job.texel_grid = audit.grid
         with self._condition:
-            self._measured_texel_grid = audited
+            self._measured_texel_grid = audit.grid
+        if not audit.audited:
+            return
+        # Edge columns and rows the export never showed a dot for, at either
+        # end, are under the frame: the two rightmost columns of the ornate
+        # XXL (live) took a refill from every interim audit and stayed bare.
+        # Only whole edge runs count; a lone missing index inside the sign
+        # is a dropped press, and the touch-up will see it.
+        columns = self._edge_runs(audit.missing_columns, audit.grid.columns)
+        rows = self._edge_runs(audit.missing_rows, audit.grid.rows)
+        if columns or rows:
+            job.unreachable_columns = tuple(sorted(set(job.unreachable_columns) | columns))
+            job.unreachable_rows = tuple(sorted(set(job.unreachable_rows) | rows))
+            LOGGER.warning(
+                "Rust's export never showed a dot in columns %s or rows %s: they are "
+                "under the frame and are left out of the plan",
+                sorted(columns) or "none",
+                sorted(rows) or "none",
+            )
+
+    @staticmethod
+    def _edge_runs(missing: "Sequence[int]", count: int) -> set[int]:
+        """The indices of ``missing`` that run unbroken from either edge."""
+
+        present = set(int(k) for k in missing)
+        edges: set[int] = set()
+        k = 0
+        while k in present and k < count:
+            edges.add(k)
+            k += 1
+        k = count - 1
+        while k in present and k >= 0:
+            edges.add(k)
+            k -= 1
+        return edges
 
     @staticmethod
     def _visible_extent(job: _Job, grid: TexelGridModel) -> Any:
@@ -6597,6 +6631,12 @@ class Painter:
             if job is not None:
                 if job.refilled is not None:
                     again = int((miss & job.refilled).sum())
+                    if again:
+                        # A refill that came back bare was aimed where the
+                        # last one was; where the export shows it landed
+                        # says which way to aim it next (live: 1,558 cells
+                        # refilled by every audit and bare again).
+                        self._learn_cell_nudges(export, indices, palette, job.refilled, miss)
                     job.refilled = job.refilled | miss
                 else:
                     job.refilled = miss.copy()

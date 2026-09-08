@@ -930,6 +930,15 @@ class TexelGridModel:
     # the wrong step, every dab lands one texel over.  Empty means unaudited.
     aim_nudge_x: tuple[float, ...] = ()
     aim_nudge_y: tuple[float, ...] = ()
+    # The same corrections at the far end of each index - a column's aim at
+    # the bottom of the sign, a row's at its right - interpolated linearly
+    # between the two ends.  The cursor map is sheared, and a row whose aim
+    # sits near a texel boundary lands on one row at the left and the next
+    # at the right (live: a Shift line drawn as a one-row step, its row bare
+    # for 600 texels); one nudge per row cannot describe that, two can.
+    # Empty means the near-end nudge holds all the way across.
+    aim_nudge_x_far: tuple[float, ...] = ()
+    aim_nudge_y_far: tuple[float, ...] = ()
     # Measured cursor tables (:mod:`app.cursor_map`): for every texel column
     # the first and last whole screen x, inclusive, at which a press stamps
     # it, and likewise for rows.  Read off the sign's own exported texture
@@ -984,6 +993,10 @@ class TexelGridModel:
             table = getattr(self, name)
             if table and len(table) != count:
                 raise ValueError(f"{name} must hold one pixel run per texel")
+        for name, near in (("aim_nudge_x_far", self.aim_nudge_x), ("aim_nudge_y_far", self.aim_nudge_y)):
+            far = getattr(self, name)
+            if far and len(far) != len(near):
+                raise ValueError(f"{name} must pair one value with each near-end nudge")
             if any(int(last) < int(first) for first, last in table):
                 raise ValueError(f"{name} runs must be first <= last")
         if self.texture_columns and (
@@ -1138,6 +1151,8 @@ class TexelGridModel:
                 aim_map_x=new_map,
                 aim_nudge_x=(),
                 aim_nudge_y=(),
+                aim_nudge_x_far=(),
+                aim_nudge_y_far=(),
                 texture_columns=int(texture_count),
                 texture_offset_x=int(first),
             )
@@ -1151,6 +1166,8 @@ class TexelGridModel:
             aim_map_y=new_map,
             aim_nudge_x=(),
             aim_nudge_y=(),
+            aim_nudge_x_far=(),
+            aim_nudge_y_far=(),
             texture_rows=int(texture_count),
             texture_offset_y=int(first),
         )
@@ -1305,10 +1322,18 @@ class TexelGridModel:
 
         if self.aim_nudge_x:
             index = min(max(int(u), 0), len(self.aim_nudge_x) - 1)
-            x += self.aim_nudge_x[index]
+            nudge = self.aim_nudge_x[index]
+            if self.aim_nudge_x_far:
+                t = min(max(v / max(1, self.rows), 0.0), 1.0)
+                nudge += (self.aim_nudge_x_far[index] - nudge) * t
+            x += nudge
         if self.aim_nudge_y:
             index = min(max(int(v), 0), len(self.aim_nudge_y) - 1)
-            y += self.aim_nudge_y[index]
+            nudge = self.aim_nudge_y[index]
+            if self.aim_nudge_y_far:
+                t = min(max(u / max(1, self.columns), 0.0), 1.0)
+                nudge += (self.aim_nudge_y_far[index] - nudge) * t
+            y += nudge
         return x, y
 
     def clamp_rect(self, canvas: Any) -> SimpleNamespace:
@@ -1415,6 +1440,10 @@ class TexelGridModel:
             value["aimNudgeX"] = list(self.aim_nudge_x)
         if self.aim_nudge_y:
             value["aimNudgeY"] = list(self.aim_nudge_y)
+        if self.aim_nudge_x_far:
+            value["aimNudgeXFar"] = list(self.aim_nudge_x_far)
+        if self.aim_nudge_y_far:
+            value["aimNudgeYFar"] = list(self.aim_nudge_y_far)
         if self.aim_columns:
             value["aimColumns"] = [[int(a), int(b)] for a, b in self.aim_columns]
         if self.aim_rows:
@@ -1445,6 +1474,8 @@ class TexelGridModel:
             aim_map_y=tuple(float(v) for v in value.get("aimMapY", (0.0, 0.0, 0.0, 0.0))),
             aim_nudge_x=tuple(float(v) for v in value.get("aimNudgeX", ())),
             aim_nudge_y=tuple(float(v) for v in value.get("aimNudgeY", ())),
+            aim_nudge_x_far=tuple(float(v) for v in value.get("aimNudgeXFar", ())),
+            aim_nudge_y_far=tuple(float(v) for v in value.get("aimNudgeYFar", ())),
             aim_columns=tuple(
                 (int(run[0]), int(run[1])) for run in value.get("aimColumns", ())
             ),
@@ -2051,14 +2082,26 @@ _EXPORT_AUDIT_MAX_NUDGE_PIXELS = 3.0
 _EXPORT_AUDIT_SEARCH_TEXELS = 3
 
 
+@dataclass(frozen=True, slots=True)
+class ExportAudit:
+    """What the export audit made of the grid: the aims, and what it never saw."""
+
+    grid: TexelGridModel
+    # Columns and rows whose dot the export never showed, at both ends, in
+    # the first round: under the frame, or beyond the texture.
+    missing_columns: tuple[int, ...] = ()
+    missing_rows: tuple[int, ...] = ()
+    audited: bool = True
+
+
 def audit_cursor_map_by_export(
     grid: TexelGridModel,
     dab_batch: "Callable[[Sequence[tuple[int, int]], str], None]",
     read_export: "Callable[[str], SignExport | None]",
     *,
     rounds: int = 3,
-) -> TexelGridModel:
-    """One dot per column and per row, read back from Rust's export; nudge the aims.
+) -> ExportAudit:
+    """Two dots per column and per row, read back from Rust's export; nudge the aims.
 
     The screen audit judges a landing by where the stamp is drawn, against a
     lattice fitted to under two pixels per texel; on the XXL it called 3 of
@@ -2066,34 +2109,52 @@ def audit_cursor_map_by_export(
     fifth of all dots one texel from where the plan wanted them (live,
     2026-09-07 19:22: 304 of 400 timing dots, 71-83 of 96 dab-probe dots,
     at every Size).  The export is the texture itself, so a landing read
-    from it is exact.  Starting from the aims as they are, each round dabs
-    every index still in question, reads the export, and nudges the aim of
-    every dot that landed a texel over by a whole pixel the other way; the
-    next round re-checks just those.  A dot missing from the export (a
-    dropped press, or a texel under the frame) is left alone.
+    from it is exact.
+
+    Each index gets a dot near each end - a column's near its top and its
+    bottom, a row's near its left and its right - because the cursor map is
+    sheared and a row aimed near a boundary can land on one row at the left
+    and the next at the right (live, 2026-09-07 20:47: Shift lines drawn as
+    one-row steps, two rows bare for 600 texels each).  Each end's aim is
+    nudged a whole pixel the other way when its dot landed a texel over,
+    and the nudge is interpolated between the ends; rounds re-check just
+    the indices still off.  A dot missing from the export at both ends in
+    the first round names an index the sign cannot show (under the frame)
+    and is reported; a dot missing later (a dropped press) is left alone.
     """
 
     from dataclasses import replace as _replace
 
-    base = _replace(grid, aim_nudge_x=(), aim_nudge_y=())
-    nudge_x = list(grid.aim_nudge_x) if grid.aim_nudge_x else [0.0] * grid.columns
-    nudge_y = list(grid.aim_nudge_y) if grid.aim_nudge_y else [0.0] * grid.rows
-    if len(nudge_x) != grid.columns:
-        nudge_x = [0.0] * grid.columns
-    if len(nudge_y) != grid.rows:
-        nudge_y = [0.0] * grid.rows
+    base = _replace(grid, aim_nudge_x=(), aim_nudge_y=(), aim_nudge_x_far=(), aim_nudge_y_far=())
 
-    def stagger(k: int, other_count: int) -> int:
-        span = max(1, other_count - 8)
+    def start(near: tuple[float, ...], far: tuple[float, ...], count: int) -> tuple[list[float], list[float]]:
+        near_list = list(near) if near and len(near) == count else [0.0] * count
+        far_list = list(far) if far and len(far) == count else list(near_list)
+        return near_list, far_list
+
+    nudge_x, nudge_x_far = start(grid.aim_nudge_x, grid.aim_nudge_x_far, grid.columns)
+    nudge_y, nudge_y_far = start(grid.aim_nudge_y, grid.aim_nudge_y_far, grid.rows)
+
+    def stagger(k: int, span: int) -> int:
         stride = 37
         while math.gcd(stride, span) != 1:
             stride += 1
-        return 4 + (k * stride) % span
+        return (k * stride) % span
+
+    def other_coordinate(k: int, other_count: int, far_end: bool) -> int:
+        # In the outer tenth of the other axis, staggered so neighbouring
+        # indices' dots are never side by side; a few texels in from the edge.
+        band = max(1, other_count // 10)
+        offset = 4 + stagger(k, max(1, band - 2))
+        return other_count - 1 - offset if far_end else offset
+
+    def interpolated(near: list[float], far: list[float], k: int, t: float) -> float:
+        return near[k] + (far[k] - near[k]) * t
 
     def aim_for(u_texel: int, v_texel: int) -> tuple[int, int]:
         x, y = base.cursor_point(u_texel + 0.5, v_texel + 0.5)
-        x += nudge_x[u_texel]
-        y += nudge_y[v_texel]
+        x += interpolated(nudge_x, nudge_x_far, u_texel, (v_texel + 0.5) / max(1, grid.rows))
+        y += interpolated(nudge_y, nudge_y_far, v_texel, (u_texel + 0.5) / max(1, grid.columns))
         return int(math.floor(x + 0.5)), int(math.floor(y + 0.5))
 
     def landing(painted: np.ndarray, u_texel: int, v_texel: int) -> tuple[int, int] | None:
@@ -2111,11 +2172,12 @@ def audit_cursor_map_by_export(
         return int(us[best]) - u_texel, int(vs[best]) - v_texel
 
     corrected = {"x": 0, "y": 0}
+    missing_by_axis: dict[str, tuple[int, ...]] = {"x": (), "y": ()}
 
     def audit_axis(along_x: bool) -> bool:
         count = grid.columns if along_x else grid.rows
         other = grid.rows if along_x else grid.columns
-        nudges = nudge_x if along_x else nudge_y
+        near, far = (nudge_x, nudge_x_far) if along_x else (nudge_y, nudge_y_far)
         name = "columns" if along_x else "rows"
         pitch = grid.aim_pitch_x if along_x else grid.aim_pitch_y
         origin = grid.aim_origin_x if along_x else grid.aim_origin_y
@@ -2123,10 +2185,12 @@ def audit_cursor_map_by_export(
         for round_index in range(rounds):
             if not targets:
                 break
-            texels = [
-                (k, stagger(k, other)) if along_x else (stagger(k, other), k) for k in targets
-            ]
-            dab_batch([aim_for(u, v) for u, v in texels], f"{name} export aim audit {round_index + 1}")
+            dots: list[tuple[int, bool, int, int]] = []  # index, far end, u, v
+            for k in targets:
+                for far_end in (False, True):
+                    o = other_coordinate(k, other, far_end)
+                    dots.append((k, far_end, k, o) if along_x else (k, far_end, o, k))
+            dab_batch([aim_for(u, v) for _k, _f, u, v in dots], f"{name} export aim audit {round_index + 1}")
             export = read_export(f"the {name} export aim audit {round_index + 1}")
             if export is None or (export.columns, export.rows) != (grid.columns, grid.rows):
                 LOGGER.warning(
@@ -2135,47 +2199,58 @@ def audit_cursor_map_by_export(
                 )
                 return False
             painted = np.asarray(export.painted, dtype=bool)
-            displaced: list[int] = []
-            missing = 0
-            for k, (u, v) in zip(targets, texels):
+            displaced: set[int] = set()
+            not_found: dict[int, int] = {}
+            for k, far_end, u, v in dots:
                 found = landing(painted, u, v)
                 if found is None:
-                    missing += 1
+                    not_found[k] = not_found.get(k, 0) + 1
                     continue
                 offset = found[0] if along_x else found[1]
                 if offset == 0:
                     continue
-                proposed = nudges[k] - float(np.sign(offset))
+                table = far if far_end else near
+                proposed = table[k] - float(np.sign(offset))
                 if abs(proposed) > _EXPORT_AUDIT_MAX_NUDGE_PIXELS:
                     continue
                 aimed = origin + (k + 0.5) * pitch + proposed
                 if not (origin - 0.5 * pitch <= aimed <= origin + (count - 0.5) * pitch):
                     continue
-                nudges[k] = proposed
-                displaced.append(k)
+                table[k] = proposed
+                displaced.add(k)
             if round_index == 0:
                 corrected["x" if along_x else "y"] = len(displaced)
+                missing_by_axis["x" if along_x else "y"] = tuple(
+                    sorted(k for k, misses in not_found.items() if misses == 2)
+                )
             LOGGER.info(
-                "%s export aim audit round %d: %d of %d dots landed a texel off in the "
-                "export, %d not found%s",
+                "%s export aim audit round %d: %d of %d indices landed a texel off at "
+                "an end in the export, %d dots not found%s",
                 name,
                 round_index + 1,
                 len(displaced),
                 len(targets),
-                missing,
+                sum(not_found.values()),
                 "; nudging and re-checking" if displaced and round_index + 1 < rounds else "",
             )
-            targets = displaced
+            targets = sorted(displaced)
         return True
 
     if not audit_axis(along_x=True) or not audit_axis(along_x=False):
-        return grid
+        return ExportAudit(grid, audited=False)
     LOGGER.info(
         "Export aim audit corrected %d column aims and %d row aims by whole pixels",
         corrected["x"],
         corrected["y"],
     )
-    return _replace(grid, aim_nudge_x=tuple(nudge_x), aim_nudge_y=tuple(nudge_y))
+    audited = _replace(
+        grid,
+        aim_nudge_x=tuple(nudge_x),
+        aim_nudge_y=tuple(nudge_y),
+        aim_nudge_x_far=tuple(nudge_x_far),
+        aim_nudge_y_far=tuple(nudge_y_far),
+    )
+    return ExportAudit(audited, missing_by_axis["x"], missing_by_axis["y"])
 
 
 # A measured count this many texels from a known texture size is the known
