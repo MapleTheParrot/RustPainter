@@ -92,6 +92,7 @@ from .texel_grid import (
     TexelGridModel,
     anchor_dot_texels,
     audit_cursor_map,
+    audit_cursor_map_by_export,
     find_quad_edges,
     fit_export_anchor,
     locate_stamps,
@@ -3765,6 +3766,7 @@ class Painter:
                     with self._condition:
                         self._measured_texel_grid = placed
                     self._measured_export_lag_seconds = float(wait)
+                    self._audit_aim_by_export(job)
                     LOGGER.info(
                         "Rust's export shows this sign's painting %.0f s after the "
                         "last stroke (%d of %d dots): the sign's %dx%d grid is "
@@ -3892,6 +3894,55 @@ class Painter:
             "reads the screen.  The painting goes ahead.",
             self._EXPORT_LAG_WAITS[-1],
         )
+
+    def _audit_aim_by_export(self, job: _Job) -> None:
+        """Nudge every column's and row's aim by what Rust's export shows of a dot.
+
+        Runs once the grid is placed in the texture and the export answers:
+        the screen audit cannot see a texel of displacement at under two
+        pixels per texel, the export can (see
+        :func:`app.texel_grid.audit_cursor_map_by_export`).
+        """
+
+        grid = job.texel_grid
+        target = job.target
+        settings = job.settings
+        if grid is None or not grid.anchored or not job.export_usable:
+            return
+        box = target.brush_size_box
+        canvas = target.canvas
+        self._update_progress_state(
+            PainterState.RUNNING,
+            "Auditing the cursor aim against Rust's export, one dot per row and column",
+            phase="calibrate",
+        )
+
+        def dab_batch(points: "Sequence[tuple[int, int]]", label: str) -> None:
+            epoch = self._pause_generation_value()
+            self._clear_canvas(job, quiet=True)
+            epoch = self._pause_generation_value()
+            if box is not None:
+                self._write_brush_size(box, BRUSH_SIZE_MIN, settings, epoch)
+            self._select_color(self._SWEEP_COLOR, target, settings, epoch, apply_correction=False)
+            for x, y in points:
+                point = (
+                    min(max(int(x), canvas.left), canvas.left + canvas.width - 1),
+                    min(max(int(y), canvas.top), canvas.top + canvas.height - 1),
+                )
+                self._screen_stroke(point, point, settings, epoch)
+                self._interruptible_sleep(
+                    self._stroke_gap(settings.delay_between_strokes_seconds),
+                    epoch=epoch,
+                    check_focus=True,
+                )
+
+        def read_export(why: str) -> SignExport | None:
+            return self._export_texture(job, self._pause_generation_value(), why=why)
+
+        audited = audit_cursor_map_by_export(grid, dab_batch, read_export)
+        job.texel_grid = audited
+        with self._condition:
+            self._measured_texel_grid = audited
 
     @staticmethod
     def _visible_extent(job: _Job, grid: TexelGridModel) -> Any:
@@ -4622,6 +4673,9 @@ class Painter:
     _DAB_PROBE_SIZES = DAB_PROBE_SIZES
     _DAB_PROBE_DOTS = DAB_PROBE_DOTS
     _DAB_PROBE_MAX_MISSES = DAB_PROBE_MAX_MISSES
+    # Read from the export, a Size missing at most this share of its dabs is
+    # still adopted when none lands them all; the touch-up refills the rest.
+    _DAB_PROBE_EXPORT_MISS_FRACTION = 0.2
     _DAB_PROBE_MIN_DABS = DAB_PROBE_MIN_DABS
 
     def _plan_needs_dab_probe(self, plan: PaintPlan) -> bool:
@@ -4724,6 +4778,7 @@ class Painter:
 
         last_color: RGBColor | None = None
         chosen: tuple[float, bool] | None = None
+        fallback: tuple[int, int, float, bool] | None = None
         # Point before sweep at each Size: the least invasive stamp that
         # lands every dot wins.  A point touches nothing but its texel; a
         # sweep reaches sideways, and a wider brush reaches all round. A wider
@@ -4855,12 +4910,33 @@ class Painter:
                 if misses <= self._DAB_PROBE_MAX_MISSES:
                     chosen = (float(size), sweep)
                     break
+                if read == "the export" and counted > 0 and (
+                    fallback is None or misses < fallback[0]
+                ):
+                    fallback = (misses, counted, float(size), sweep)
         except (_RetryAction, _AbortRequested):
             raise
         except Exception as exc:
             raise RuntimeError(
                 "The one-cell brush could not be proved on this sign; no artwork "
                 f"was painted ({exc})"
+            )
+        if chosen is None and fallback is not None and fallback[0] <= math.ceil(
+            self._DAB_PROBE_EXPORT_MISS_FRACTION * fallback[1]
+        ):
+            # Read texel-exactly, a Size that lands nearly every dab is a
+            # usable brush: the export-read touch-up refills the few it
+            # misses, re-aiming them from where the export says they went.
+            # Refusing the job here left the user with an erased sign and
+            # nothing painted (live, 2026-09-07 19:25, 83 of 96 landed).
+            chosen = (fallback[2], fallback[3])
+            LOGGER.warning(
+                "No Size landed every lone dab; Size %s %s landed %d of %d in the "
+                "export, and the export-read touch-up will refill the rest",
+                format_brush_size(fallback[2]),
+                "swept across the texel" if fallback[3] else "pressed at a point",
+                fallback[1] - fallback[0],
+                fallback[1],
             )
         if chosen is None:
             tried = ", ".join(

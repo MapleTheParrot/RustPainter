@@ -1963,6 +1963,51 @@ def test_the_export_places_the_grid_in_a_texture_the_frame_hides_part_of() -> No
     assert TexelGridModel.from_dict(grid.to_dict()) == grid
 
 
+def test_the_export_audit_re_aims_rows_the_screen_audit_cannot_see() -> None:
+    """Live (ornate XXL, 2026-09-07 19:22): after the screen audit called 3 of
+    1,000 columns off, the export showed a fifth of every probe's dots one
+    texel from their target, and the dab probe refused the job.  A band of
+    rows whose presses land one row lower than aimed - too small a shift for
+    the screen to see at this pitch - is found in the export and nudged
+    before any artwork, so the timing and dab probes then land every dot
+    and the picture goes down where the plan put it."""
+
+    controller = MockInputController()
+    controller.emits_real_input = True  # type: ignore[misc]
+    profile = _profile_with_download()
+    sign = ReplayingTexelSign(
+        controller,
+        profile,
+        columns=128,
+        rows=64,
+        origin=(99.4, 100.8),
+        pitch=(5.02, 5.01),
+        cursor_shift=(1.3, -0.7),
+        texture_margin=(10, 6, 12, 5),
+    )
+    # Presses in the band of screen rows holding texel rows 28-32 land a
+    # row lower than aimed.
+    y_low = 100.8 + 28 * 5.01
+    y_high = 100.8 + 33 * 5.01
+    sign.cursor_band = (y_low, y_high, 5.0)
+    painter = _impatient(Painter(controller, screen_capture=sign.capture))
+    painter._DAB_PROBE_MIN_DABS = 0  # type: ignore[misc]
+    painter.use_export_reader(sign.export)
+
+    assert painter.start(_dab_plan(), profile, _settings())
+    assert painter.wait(90.0)
+    assert painter.state is PainterState.COMPLETED, painter.state_reason
+    grid = painter.measured_texel_grid
+    assert grid is not None and grid.anchored
+    assert grid.aim_nudge_y and any(grid.aim_nudge_y[v] < 0 for v in range(28, 33))
+    sign.capture(profile.canvas)
+    expected = {(x, y) for y in (12, 30, 50) for x in (20, 25, 30, 61, 100)} | {
+        (x, 40) for x in range(4, 61)
+    }
+    assert set(sign.painted) == expected
+    assert painter.measured_detail_size == pytest.approx(1.0)
+
+
 def test_a_plan_nearly_the_signs_size_is_resampled_onto_its_texels() -> None:
     """Live on the XXL ornate frame: a 906x491 plan, made at a grid an earlier
     job had miscounted, met a job that measured 1024x512.  Stretched to fit,

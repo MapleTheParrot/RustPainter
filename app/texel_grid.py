@@ -2044,6 +2044,140 @@ def audit_cursor_map(
     )
 
 
+# The most pixels one index's aim may be nudged in all, screen audit and
+# export audit together, and how far (texels) from its own texel a dot is
+# looked for in the export.
+_EXPORT_AUDIT_MAX_NUDGE_PIXELS = 3.0
+_EXPORT_AUDIT_SEARCH_TEXELS = 3
+
+
+def audit_cursor_map_by_export(
+    grid: TexelGridModel,
+    dab_batch: "Callable[[Sequence[tuple[int, int]], str], None]",
+    read_export: "Callable[[str], SignExport | None]",
+    *,
+    rounds: int = 3,
+) -> TexelGridModel:
+    """One dot per column and per row, read back from Rust's export; nudge the aims.
+
+    The screen audit judges a landing by where the stamp is drawn, against a
+    lattice fitted to under two pixels per texel; on the XXL it called 3 of
+    1,000 columns off after correcting 300, and the export then showed a
+    fifth of all dots one texel from where the plan wanted them (live,
+    2026-09-07 19:22: 304 of 400 timing dots, 71-83 of 96 dab-probe dots,
+    at every Size).  The export is the texture itself, so a landing read
+    from it is exact.  Starting from the aims as they are, each round dabs
+    every index still in question, reads the export, and nudges the aim of
+    every dot that landed a texel over by a whole pixel the other way; the
+    next round re-checks just those.  A dot missing from the export (a
+    dropped press, or a texel under the frame) is left alone.
+    """
+
+    from dataclasses import replace as _replace
+
+    base = _replace(grid, aim_nudge_x=(), aim_nudge_y=())
+    nudge_x = list(grid.aim_nudge_x) if grid.aim_nudge_x else [0.0] * grid.columns
+    nudge_y = list(grid.aim_nudge_y) if grid.aim_nudge_y else [0.0] * grid.rows
+    if len(nudge_x) != grid.columns:
+        nudge_x = [0.0] * grid.columns
+    if len(nudge_y) != grid.rows:
+        nudge_y = [0.0] * grid.rows
+
+    def stagger(k: int, other_count: int) -> int:
+        span = max(1, other_count - 8)
+        stride = 37
+        while math.gcd(stride, span) != 1:
+            stride += 1
+        return 4 + (k * stride) % span
+
+    def aim_for(u_texel: int, v_texel: int) -> tuple[int, int]:
+        x, y = base.cursor_point(u_texel + 0.5, v_texel + 0.5)
+        x += nudge_x[u_texel]
+        y += nudge_y[v_texel]
+        return int(math.floor(x + 0.5)), int(math.floor(y + 0.5))
+
+    def landing(painted: np.ndarray, u_texel: int, v_texel: int) -> tuple[int, int] | None:
+        reach = _EXPORT_AUDIT_SEARCH_TEXELS
+        u0, u1 = max(0, u_texel - reach), min(grid.columns, u_texel + reach + 1)
+        v0, v1 = max(0, v_texel - reach), min(grid.rows, v_texel + reach + 1)
+        window = painted[v0:v1, u0:u1]
+        if not window.any():
+            return None
+        vs, us = np.nonzero(window)
+        us = us + u0
+        vs = vs + v0
+        distance = np.maximum(np.abs(us - u_texel), np.abs(vs - v_texel))
+        best = int(np.argmin(distance))
+        return int(us[best]) - u_texel, int(vs[best]) - v_texel
+
+    corrected = {"x": 0, "y": 0}
+
+    def audit_axis(along_x: bool) -> bool:
+        count = grid.columns if along_x else grid.rows
+        other = grid.rows if along_x else grid.columns
+        nudges = nudge_x if along_x else nudge_y
+        name = "columns" if along_x else "rows"
+        pitch = grid.aim_pitch_x if along_x else grid.aim_pitch_y
+        origin = grid.aim_origin_x if along_x else grid.aim_origin_y
+        targets = list(range(count))
+        for round_index in range(rounds):
+            if not targets:
+                break
+            texels = [
+                (k, stagger(k, other)) if along_x else (stagger(k, other), k) for k in targets
+            ]
+            dab_batch([aim_for(u, v) for u, v in texels], f"{name} export aim audit {round_index + 1}")
+            export = read_export(f"the {name} export aim audit {round_index + 1}")
+            if export is None or (export.columns, export.rows) != (grid.columns, grid.rows):
+                LOGGER.warning(
+                    "%s export aim audit: no export to read the dots from; leaving the aims alone",
+                    name,
+                )
+                return False
+            painted = np.asarray(export.painted, dtype=bool)
+            displaced: list[int] = []
+            missing = 0
+            for k, (u, v) in zip(targets, texels):
+                found = landing(painted, u, v)
+                if found is None:
+                    missing += 1
+                    continue
+                offset = found[0] if along_x else found[1]
+                if offset == 0:
+                    continue
+                proposed = nudges[k] - float(np.sign(offset))
+                if abs(proposed) > _EXPORT_AUDIT_MAX_NUDGE_PIXELS:
+                    continue
+                aimed = origin + (k + 0.5) * pitch + proposed
+                if not (origin - 0.5 * pitch <= aimed <= origin + (count - 0.5) * pitch):
+                    continue
+                nudges[k] = proposed
+                displaced.append(k)
+            if round_index == 0:
+                corrected["x" if along_x else "y"] = len(displaced)
+            LOGGER.info(
+                "%s export aim audit round %d: %d of %d dots landed a texel off in the "
+                "export, %d not found%s",
+                name,
+                round_index + 1,
+                len(displaced),
+                len(targets),
+                missing,
+                "; nudging and re-checking" if displaced and round_index + 1 < rounds else "",
+            )
+            targets = displaced
+        return True
+
+    if not audit_axis(along_x=True) or not audit_axis(along_x=False):
+        return grid
+    LOGGER.info(
+        "Export aim audit corrected %d column aims and %d row aims by whole pixels",
+        corrected["x"],
+        corrected["y"],
+    )
+    return _replace(grid, aim_nudge_x=tuple(nudge_x), aim_nudge_y=tuple(nudge_y))
+
+
 # A measured count this many texels from a known texture size is the known
 # size seen through a frame-hidden edge texel or two; farther is a miscount.
 _KNOWN_COUNT_SNAP_TEXELS = 5
