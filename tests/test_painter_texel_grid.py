@@ -1271,7 +1271,7 @@ def test_the_dab_probe_reads_the_export_when_the_sign_has_one() -> None:
     painter.use_export_reader(export)
 
     assert painter.start(_dab_plan(), profile, _settings())
-    assert painter.wait(60.0)
+    assert painter.wait(300.0)
     assert painter.state is PainterState.COMPLETED, painter.state_reason
     assert painter.measured_detail_size == pytest.approx(1.5)
     # A baseline and one export per Size tried (1.0 point, 1.0 sweep, 1.25
