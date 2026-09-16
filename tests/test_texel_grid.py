@@ -593,3 +593,22 @@ def test_a_short_self_consistent_count_is_a_hidden_band_not_a_miscount() -> None
     assert abs(1.7830 / 1.824 - 1.0) <= _HIDDEN_BAND_PITCH_TOLERANCE
     assert abs(1.963 / 1.82 - 1.0) > _HIDDEN_BAND_PITCH_TOLERANCE  # a rung miscounted at the foot
     assert 999 >= (1.0 - _KNOWN_COUNT_TOLERANCE) * 1024
+
+
+def test_a_two_pixel_stamp_is_one_stamp_even_when_the_scout_read_one_pixel() -> None:
+    """Live on the XXL (1.75 px texels) the scout stamp measured 1 px, the
+    extent limit became 1.6 px, and 86 of 98 staircase stamps that had all
+    landed were discarded for spanning two screen pixels."""
+
+    from app.texel_grid import locate_stamps, stamp_extent_limit
+
+    diff = np.zeros((20, 20), dtype=np.float32)
+    diff[9:11, 9:11] = 120.0  # a texel straddling the pixel lattice
+    limit = stamp_extent_limit(1.0)
+    assert limit >= 2.0
+    found = locate_stamps(diff, [(10.0, 10.0)], 3.0, max_extent=limit)
+    assert found[0] is not None
+    assert found[0] == pytest.approx((10.0, 10.0), abs=0.01)
+    # Two stamps a spacing apart in one window are still told apart.
+    diff[9:11, 16:18] = 120.0
+    assert locate_stamps(diff, [(13.0, 10.0)], 5.0, max_extent=limit)[0] is None

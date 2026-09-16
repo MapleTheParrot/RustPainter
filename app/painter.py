@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import threading
+import re
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -864,6 +865,14 @@ class Painter:
         self._mouse_drift_started = 0.0
         self._measured_brush_size_model: BrushSizeModel | None = None
         self._measured_texel_grid: TexelGridModel | None = None
+        # Where the grid probe's captures are written for diagnosis, or None
+        # to keep nothing.  The GUI points it at its runs folder; a probe that
+        # fails live (the XXL sign, 2026-09-16: "too few stamps landed", twice,
+        # with nothing kept to say why) can then be read afterwards.  Nothing
+        # written here may interrupt the job.
+        self.probe_diagnostics_directory: Path | None = None
+        self._probe_diagnostics_run: Path | None = None
+        self._probe_diagnostics_count = 0
         # The press hold this job's probe proved on its sign, or None while
         # unmeasured; applies to stationary presses only.
         self._measured_press_hold_seconds: float | None = None
@@ -1052,6 +1061,8 @@ class Painter:
             ):
                 raise RuntimeError("Cannot replace a paint job while one is active")
             self._job = _Job(plan, target, resolved_settings, start_stroke=start_stroke)
+            self._probe_diagnostics_run = None
+            self._probe_diagnostics_count = 0
             self._measured_press_hold_seconds = None
             self._measured_export_lag_seconds = None
             self._measured_detail_size = None
@@ -1131,6 +1142,8 @@ class Painter:
             )
             self._measured_brush_size_model = None
             self._measured_texel_grid = None
+            self._probe_diagnostics_run = None
+            self._probe_diagnostics_count = 0
             self._measured_press_hold_seconds = None
             self._measured_export_lag_seconds = None
             self._measured_detail_size = None
@@ -3060,17 +3073,39 @@ class Painter:
             or job.target.brush_size_box is None
         ):
             return None
-        try:
-            return self._measure_texel_grid(job)
-        except (_RetryAction, _AbortRequested):
-            raise
-        except Exception as exc:  # the fallback is the previous behaviour
-            LOGGER.warning(
-                "The texel grid could not be measured (%s); strokes are laid "
-                "out from the brush measurement instead",
-                exc,
-            )
-            return None
+        attempts = max(1, int(self._GRID_PROBE_ATTEMPTS))
+        for attempt in range(1, attempts + 1):
+            try:
+                if attempt > 1:
+                    # Stamping over the failed attempt's marks would hide the
+                    # stamps that land on them; the probe reads a bare sign.
+                    self._clear_canvas(job, quiet=True)
+                return self._measure_texel_grid(job)
+            except (_RetryAction, _AbortRequested):
+                raise
+            except Exception as exc:  # the fallback is the previous behaviour
+                if attempt < attempts:
+                    LOGGER.warning(
+                        "The texel grid could not be measured (%s); clearing the "
+                        "sign and stamping the probe again (attempt %d of %d)",
+                        exc,
+                        attempt + 1,
+                        attempts,
+                    )
+                    continue
+                LOGGER.warning(
+                    "The texel grid could not be measured (%s); strokes are laid "
+                    "out from the brush measurement instead",
+                    exc,
+                )
+        return None
+
+    # The grid probe is allowed one more go on a fresh sign before the job
+    # falls back to the brush model: live on the fine-pitch XXL sign the
+    # probe succeeds most runs, not all, and the fallback lays a half-native
+    # plan out as one-texel rows on a two-texel pitch - every other texel
+    # row bare (2026-09-16).
+    _GRID_PROBE_ATTEMPTS = 2
 
     # Margin captured around the calibrated rectangle so the sign quad's own
     # edges are in shot, as a fraction of the longer side and a floor in pixels.
@@ -4169,9 +4204,57 @@ class Painter:
                 )
                 self._screen_stroke(point, point, settings, batch_epoch)
             after = self._capture_parked(canvas, park, batch_epoch)
-            return stamp_diff(before, after)
+            diff = stamp_diff(before, after)
+            self._record_probe_batch(plan, canvas, before, after, diff)
+            return diff
 
         return stamp_batch
+
+    def _record_probe_batch(
+        self, plan: GridProbePlan, canvas: ScreenRect, before: Any, after: Any, diff: Any
+    ) -> None:
+        """Keep one probe batch's captures, its diff and where it stamped.
+
+        Written under ``probe_diagnostics_directory`` in a folder per job,
+        numbered in the order the batches went down.  A probe that cannot
+        read its own stamps is otherwise diagnosed from a log line saying
+        so and nothing else.
+        """
+
+        root = self.probe_diagnostics_directory
+        if root is None:
+            return
+        try:
+            import json
+
+            import numpy as np
+            from PIL import Image
+
+            run = self._probe_diagnostics_run
+            if run is None:
+                run = Path(root) / time.strftime("%Y%m%d-%H%M%S")
+                run.mkdir(parents=True, exist_ok=True)
+                self._probe_diagnostics_run = run
+            self._probe_diagnostics_count += 1
+            label = re.sub(r"[^A-Za-z0-9]+", "-", str(plan.label)).strip("-") or "batch"
+            stem = f"{self._probe_diagnostics_count:02d}-{label}"
+            before.convert("RGB").save(run / f"{stem}-before.png")
+            after.convert("RGB").save(run / f"{stem}-after.png")
+            Image.fromarray(np.clip(np.asarray(diff), 0.0, 255.0).astype(np.uint8)).save(
+                run / f"{stem}-diff.png"
+            )
+            (run / f"{stem}.json").write_text(
+                json.dumps(
+                    {
+                        "label": plan.label,
+                        "canvas": [canvas.left, canvas.top, canvas.width, canvas.height],
+                        "points": [[float(x), float(y)] for x, y in plan.points],
+                    }
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            LOGGER.exception("Could not record the grid probe's captures")
 
     def _measure_texel_grid(self, job: _Job) -> TexelGridModel:
         """Stamp the smallest brush around the sign and read its texel grid.

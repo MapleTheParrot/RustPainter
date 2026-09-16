@@ -1523,6 +1523,19 @@ _STAMP_SPACING = 3.0
 # A located blob wider than this many scout-stamp widths is two stamps, not
 # one, and is discarded rather than read as a centre between them.
 _STAMP_EXTENT_LIMIT = 1.6
+# ...but never narrower than this many pixels.  A one-texel stamp on a fine
+# sign is one or two screen pixels wide depending on where its texel falls
+# on the pixel lattice: live on the XXL (1.75 px texels, 2026-09-16) the
+# scout read 1 px, the limit became 1.6 px, and 86 of 98 staircase stamps
+# that had all landed were thrown out for spanning two pixels.  Two stamps
+# in one window span the stamp spacing, many times this.
+_MIN_STAMP_EXTENT_PIXELS = 3.0
+
+
+def stamp_extent_limit(stamp: float) -> float:
+    """The widest blob still read as a single stamp of ``stamp`` pixels."""
+
+    return max(_STAMP_EXTENT_LIMIT * float(stamp), _MIN_STAMP_EXTENT_PIXELS)
 # Texels of margin kept between any stamp and the sign's edge.
 _EDGE_MARGIN_TEXELS = 2.0
 # Coarsest the staircase's pitch can be trusted to, whatever its jumps say.
@@ -2511,7 +2524,7 @@ def measure_grid(
                 flights.append((cursor, float(np.mean(across_of))))
                 all_points.extend(make_point(a, c) for a, c in zip(cursor, across_of))
         diff = stamp_batch(GridProbePlan(tuple(all_points), f"{name} staircases"))
-        centres = locate_stamps(diff, to_capture(shifted(all_points)), window, max_extent=_STAMP_EXTENT_LIMIT * stamp)
+        centres = locate_stamps(diff, to_capture(shifted(all_points)), window, max_extent=stamp_extent_limit(stamp))
         along_all = [
             (pick(c) + (left if name == "columns" else top)) if c is not None else None
             for c in centres
@@ -2611,7 +2624,7 @@ def measure_grid(
             for copy in range(copies_per_rung)
         )
         diff = stamp_batch(GridProbePlan(rung_points, f"{name} ladder"))
-        rung_centres = locate_stamps(diff, to_capture(shifted(rung_points)), window, max_extent=_STAMP_EXTENT_LIMIT * stamp)
+        rung_centres = locate_stamps(diff, to_capture(shifted(rung_points)), window, max_extent=stamp_extent_limit(stamp))
         along_rungs = [
             (pick(c) + (left if name == "columns" else top)) if c is not None else None
             for c in rung_centres
@@ -2742,7 +2755,7 @@ def measure_grid(
             diff,
             to_capture(shifted(extent_points)),
             max(window, ladder.pitch),
-            max_extent=_STAMP_EXTENT_LIMIT * stamp,
+            max_extent=stamp_extent_limit(stamp),
         )
         along_extent = [
             (pick(c) + (left if name == "columns" else top)) if c is not None else None

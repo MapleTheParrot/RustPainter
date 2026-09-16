@@ -9686,6 +9686,9 @@ class MainWindow(QMainWindow):
                     generation, str(exc)
                 ),
             )
+            painter.probe_diagnostics_directory = (
+                self._local_data_directory() / "runs" / "probes"
+            )
             # Publish only a configured READY painter. The hotkey thread can
             # then abort it atomically even before its worker thread starts.
             painter.configure(
