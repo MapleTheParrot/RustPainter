@@ -2351,3 +2351,29 @@ def test_an_export_that_never_catches_up_is_left_alone_and_the_job_still_paints(
         (x, 40) for x in range(4, 61)
     }
     assert set(sign.painted) == expected
+
+
+def test_run_end_presses_hold_the_first_texel_and_press_the_last() -> None:
+    """With the drag-end presses proved on a sign, a run is held on its first
+    texel before the path moves and pressed once more on its last texel after
+    the release; without the proof a run stays one press."""
+
+    controller = MockInputController()
+    painter = _impatient(Painter(controller))
+    settings = _settings()
+    epoch = painter._pause_generation_value()
+
+    painter._measured_drag_end_press = True
+    painter._screen_stroke((100, 50), (140, 50), settings, epoch, texel_pitch=4.0)
+    kinds = [e.kind for e in controller.events if e.kind in ("mouse_down", "mouse_up", "move")]
+    downs = [i for i, k in enumerate(kinds) if k == "mouse_down"]
+    assert len(downs) == 2 and kinds.count("mouse_up") == 2, kinds
+    assert "move" not in kinds[downs[1]:], kinds  # the last press is stationary
+    last_move = [e for e in controller.events if e.kind == "move"][-1]
+    assert (last_move.x, last_move.y) == (140, 50)
+
+    controller.events.clear()
+    painter._measured_drag_end_press = False
+    painter._screen_stroke((100, 50), (140, 50), settings, epoch, texel_pitch=4.0)
+    presses = [e.kind for e in controller.events if e.kind in ("mouse_down", "mouse_up")]
+    assert presses == ["mouse_down", "mouse_up"], presses

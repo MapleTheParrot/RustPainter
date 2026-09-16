@@ -886,6 +886,11 @@ class Painter:
         # proved on its sign, or None while unmeasured (then the floors).
         self._measured_stroke_gap_seconds: float | None = None
         self._measured_drag_rate: float | None = None
+        # Whether this sign drops the texels at the two ends of a drag, so
+        # every run starts with a held press on its first texel and ends
+        # with a press on its last (see _probe_drag_ends).  False until the
+        # probe proves the presses are needed and that they help.
+        self._measured_drag_end_press: bool = False
         # The bare sign's colour, from a capture this job took of it cleared.
         self._measured_bare_color: RGBColor | None = None
         # How the sign's texture is read back after the download button is
@@ -1070,6 +1075,7 @@ class Painter:
             self._native_plan = None
             self._measured_stroke_gap_seconds = None
             self._measured_drag_rate = None
+            self._measured_drag_end_press = False
             self._measured_bare_color = None
             self._cell_nudges = {}
             self._line_tool_badge = None
@@ -1150,6 +1156,7 @@ class Painter:
             self._measured_dab_sweep = False
             self._measured_stroke_gap_seconds = None
             self._measured_drag_rate = None
+            self._measured_drag_end_press = False
             self._measured_bare_color = None
             self._cell_nudges = {}
             self._line_tool_badge = None
@@ -2466,6 +2473,7 @@ class Painter:
                 if self._measured_detail_size is None:
                     self._probe_dab_size(job)
                 self._probe_drag_rate(job)
+                self._probe_drag_ends(job)
                 job.line_tool_ok = self._probe_line_tool(job)
                 self._clear_canvas(job)
                 break
@@ -3794,9 +3802,44 @@ class Painter:
                 )
                 previous = texels
                 if anchor.exact:
-                    placed = grid.anchored_to(
-                        export.columns, export.rows, anchor.offset_x, anchor.offset_y
-                    )
+                    # A count snapped to the sign table can run a few texels
+                    # past the texture once the export places it (live,
+                    # 2026-09-16: 512 rows placed from row 2 of 512 raised
+                    # "rows must lie inside the texture's" and cost the job
+                    # its exports).  Such an axis is laid again from the
+                    # export's placement and trimmed to the texture.
+                    placed = grid
+                    offset_x, offset_y = anchor.offset_x, anchor.offset_y
+                    if offset_x < 0 or offset_x + grid.columns > export.columns:
+                        placed = placed.reindexed(
+                            axis="x",
+                            intercept=float(offset_x),
+                            slope=1.0,
+                            canvas=self._visible_extent(job, grid),
+                            texture_count=export.columns,
+                        )
+                        offset_x = placed.texture_offset_x
+                    if offset_y < 0 or offset_y + grid.rows > export.rows:
+                        placed = placed.reindexed(
+                            axis="y",
+                            intercept=float(offset_y),
+                            slope=1.0,
+                            canvas=self._visible_extent(job, grid),
+                            texture_count=export.rows,
+                        )
+                        offset_y = placed.texture_offset_y
+                    if placed is not grid:
+                        LOGGER.warning(
+                            "The export places the %dx%d grid past the %dx%d texture's "
+                            "edge; trimmed to %dx%d texels inside it",
+                            grid.columns,
+                            grid.rows,
+                            export.columns,
+                            export.rows,
+                            placed.columns,
+                            placed.rows,
+                        )
+                    placed = placed.anchored_to(export.columns, export.rows, offset_x, offset_y)
                     job.texel_grid = placed
                     with self._condition:
                         self._measured_texel_grid = placed
@@ -4652,6 +4695,159 @@ class Painter:
 
     _DRAG_RATE_PROBE_TEXELS_PER_SECOND = DRAG_RATE_PROBE_TEXELS_PER_SECOND
     _DRAG_RATE_PROBE_MIN_RUN_TEXELS = DRAG_RATE_PROBE_MIN_RUN_TEXELS
+
+    # The drag-end probe: how many two-texel runs it lays per batch, the
+    # fewest short runs a plan must hold for the probe to pay for itself,
+    # and the end loss above which the presses are tried.
+    _DRAG_END_PROBE_RUNS = 96
+    _DRAG_END_PROBE_MIN_SHORT_RUNS = 200
+    _DRAG_END_PROBE_MAX_LOSS = 0.05
+
+    def _probe_drag_ends(self, job: _Job) -> None:
+        """Find out whether this sign drops the texels at the ends of a drag.
+
+        The game paints the texels whose centres the cursor's path crosses.
+        A drag from centre to centre begins and ends *at* two centres, and
+        a whole-pixel cursor on a fine sign stands up to a third of a texel
+        from either, so the path can start past the first centre or stop
+        short of the last and leave that texel bare.  Interior centres are
+        always crossed.  Live (XXL, 1.75 px texels, 2026-09-16): 12% of
+        first texels and 19% of last texels bare against 1.8% of interior
+        ones, on a plan whose every detailed run was two texels long - a
+        fine hatch over the whole picture.
+
+        A batch of two-texel runs goes down as the artwork would and each
+        end texel is read back from the screen.  When enough ends are
+        missing, another batch goes down with the run-end presses (a held
+        press on the first texel before the path, a fresh press on the last
+        after it) and the presses stay on only if they cut the loss.  A plan
+        with few short runs skips the probe: long runs lose one texel in a
+        hundred at most and the presses would cost them time for nothing.
+        """
+
+        settings = job.settings
+        grid = job.texel_grid
+        self._measured_drag_end_press = False
+        if not settings.measure_press_hold or grid is None or job.mode != "paint":
+            return
+        short = 0
+        for group in job.plan.color_groups:
+            for stroke in group.strokes:
+                if 2 <= int(stroke.pixel_count) <= 4 and (
+                    stroke.start_y == stroke.end_y or stroke.start_x == stroke.end_x
+                ):
+                    short += 1
+        if short < self._DRAG_END_PROBE_MIN_SHORT_RUNS:
+            LOGGER.info(
+                "The plan's %d short runs are too few for the drag-end probe to "
+                "pay for its captures; drags keep their plain ends",
+                short,
+            )
+            return
+        if grid.columns < 64 or grid.rows < 32:
+            return
+        aiming = self._aiming(job, job.plan)
+        if aiming.mapper is None or not aiming.native:
+            return
+        target = job.target
+        canvas = ScreenRect(
+            target.canvas.left,
+            target.canvas.top,
+            target.canvas.width,
+            target.canvas.height,
+        )
+        park = self._park_point(target)
+        self._update_progress_state(
+            PainterState.RUNNING,
+            "Measuring whether this sign drops the ends of short drags",
+            phase="calibrate",
+        )
+        runs = max(16, int(self._DRAG_END_PROBE_RUNS))
+        per_row = max(1, (grid.columns - 16) // 6)
+        rows_needed = int(math.ceil(runs / per_row))
+
+        def centre(u_texel: int, v_texel: int) -> tuple[int, int]:
+            return (
+                int(round(grid.origin_x + (u_texel + 0.5) * grid.pitch_x - canvas.left)),
+                int(round(grid.origin_y + (v_texel + 0.5) * grid.pitch_y - canvas.top)),
+            )
+
+        def batch(first_row: int, color_skip: RGBColor | None) -> tuple[float, RGBColor]:
+            epoch = self._pause_generation_value()
+            before = self._capture_parked(canvas, park, epoch)
+            cells: list[tuple[int, int]] = []
+            for k in range(runs):
+                row = first_row + 2 * (k // per_row)
+                u = 8 + 6 * (k % per_row)
+                if row >= grid.rows - 4 or u + 1 >= grid.columns - 8:
+                    break
+                cells.append((u, row))
+            expected = [centre(u, r) for u, r in cells] + [centre(u + 1, r) for u, r in cells]
+            color = self._probe_color_against(before, expected, skip=color_skip)
+            self._select_color(color, target, settings, epoch, apply_correction=False)
+            for u, r in cells:
+                self._execute_stroke(
+                    Stroke(u, r, u + 1, r),
+                    job.plan,
+                    aiming.paint_canvas,
+                    settings,
+                    epoch,
+                    aiming.bias,
+                    0.0,
+                    clamp_rect=aiming.clamp_canvas,
+                    mapper=aiming.mapper,
+                    texel_pitch=aiming.texel_pitch,
+                )
+                self._interruptible_sleep(
+                    self._stroke_gap(settings.delay_between_strokes_seconds),
+                    epoch=epoch,
+                    check_focus=True,
+                )
+            after = self._capture_parked(canvas, park, epoch)
+            diff = stamp_diff(before, after)
+            height, width = diff.shape[:2]
+            missing = 0
+            for x, y in expected:
+                inside = 0 <= x < width and 0 <= y < height
+                if not inside or float(diff[y, x]) < self._LINE_PROBE_DIFF_FLOOR:
+                    missing += 1
+            return missing / max(1, len(expected)), color
+
+        try:
+            first_row = grid.rows // 3
+            plain, color = batch(first_row, None)
+            LOGGER.info(
+                "Drag-end probe: %.0f%% of two-texel runs' end texels bare with plain drags",
+                100.0 * plain,
+            )
+            if plain <= self._DRAG_END_PROBE_MAX_LOSS:
+                return
+            self._measured_drag_end_press = True
+            pressed, _ = batch(first_row + 2 * rows_needed + 2, color)
+            LOGGER.info(
+                "Drag-end probe: %.0f%% of end texels bare with a press on each end",
+                100.0 * pressed,
+            )
+            if pressed < 0.5 * plain:
+                LOGGER.info(
+                    "Adopting a held press on the first texel and a press on the "
+                    "last texel of every drag on this sign"
+                )
+                return
+            self._measured_drag_end_press = False
+            LOGGER.warning(
+                "Run-end presses did not cut the end loss (%.0f%% -> %.0f%%); drags "
+                "keep their plain ends and the ends are left to the touch-up",
+                100.0 * plain,
+                100.0 * pressed,
+            )
+        except (_RetryAction, _AbortRequested):
+            raise
+        except Exception as exc:
+            self._measured_drag_end_press = False
+            LOGGER.warning(
+                "The drag-end probe could not run (%s); drags keep their plain ends", exc
+            )
 
     def _probe_drag_rate(self, job: _Job) -> None:
         """Measure how fast a long drag may run and still paint every texel.
@@ -7290,6 +7486,23 @@ class Painter:
                         retried,
                     )
                     return mismatch & ~batch_mask, sampled
+            if export is None and not self._screen_resolves_cells(job):
+                # A screen read cannot resolve single texels on a fine sign:
+                # live (XXL, 2026-09-16) it counted the picture's own browns
+                # as bare wood, the dabs that repainted them brown as misses,
+                # and climbed the Size ladder toward a 17,000-cell Size-2
+                # smear.  Without the export's word the Size stays put.
+                LOGGER.warning(
+                    "Touch-up batch %d: %d of %d dabs read as missed from the "
+                    "screen alone, which cannot tell a repainted cell from a bare "
+                    "one at this size; the one-cell brush stays at Size %s and the "
+                    "pass proceeds",
+                    batch_number,
+                    stubborn,
+                    len(batch),
+                    format_brush_size(self._measured_detail_size or BRUSH_SIZE_MIN),
+                )
+                break
             current, adopted = self._raise_one_cell_brush()
             if adopted is None:
                 LOGGER.info(
@@ -7417,6 +7630,11 @@ class Painter:
         settings = job.settings
         if not settings.measure_dab_size or not settings.apply_brush_size:
             return
+        if self._measured_export_lag_seconds is None and not self._screen_resolves_cells(job):
+            # On a fine sign only the export can say a repaint did not take
+            # (see the batch probe above); a screen verdict never widens the
+            # stamp there.
+            return
         repainted = int(previous.sum())
         stubborn = int((mismatch & previous).sum())
         if stubborn < max(
@@ -7445,6 +7663,23 @@ class Painter:
             format_brush_size(current),
             format_brush_size(adopted),
         )
+
+    def _screen_resolves_cells(self, job: _Job) -> bool:
+        """Whether a capture can tell one cell of this job's plan from the next.
+
+        The same bar the verifier's recolouring uses: a cell at least
+        :data:`RECOLOR_MIN_CELL_PIXELS` across.  Below it a screen verdict on a
+        single cell is as likely a neighbour's paint as a miss.
+        """
+
+        from .verification import RECOLOR_MIN_CELL_PIXELS
+
+        canvas = getattr(job.target, "canvas", None)
+        plan = job.plan
+        if canvas is None:
+            return True
+        cell_pixels = min(canvas.width / max(1, plan.width), canvas.height / max(1, plan.height))
+        return cell_pixels >= RECOLOR_MIN_CELL_PIXELS
 
     def _raise_one_cell_brush(self) -> tuple[float, float | None]:
         """Raise the one-cell brush one ladder step; the old Size and the new.
@@ -7745,6 +7980,7 @@ class Painter:
         self._checkpoint(epoch=epoch, check_focus=True)
         self._mouse_down(epoch)
         pressed_at = time.monotonic()
+        dragged = False
         try:
             distance = math.hypot(end_int[0] - start_int[0], end_int[1] - start_int[1])
             if distance == 0:
@@ -7769,6 +8005,17 @@ class Painter:
                     self._drag_dwell_seconds(settings), epoch=epoch, check_focus=True
                 )
                 return
+            dragged = True
+            if self._measured_drag_end_press:
+                # The game paints the texels whose centres the cursor's path
+                # crosses, and a path that starts a fraction past its first
+                # texel's centre never crosses it.  Holding the press still
+                # for the proven dab hold stamps the first texel where it
+                # stands before the path begins (live, 2026-09-16: 12% of
+                # first texels bare, 1.8% of interior ones).
+                self._interruptible_sleep(
+                    self._press_hold_seconds(settings), epoch=epoch, check_focus=True
+                )
             pace = stroke_pace(
                 distance,
                 speed_pixels_per_second=settings.stroke_speed_pixels_per_second,
@@ -7823,6 +8070,26 @@ class Painter:
                     self._interruptible_sleep(remaining, epoch=epoch, check_focus=True)
         finally:
             self.input.mouse_up(MouseButton.LEFT)
+        if dragged and self._measured_drag_end_press:
+            # The dwell at the far end does not paint the last texel when
+            # the path stopped short of its centre: the game stamps on
+            # presses and moves, not on a button held still (live,
+            # 2026-09-16: 19% of last texels bare with a 70 ms dwell).  A
+            # fresh press where the cursor already stands is the lone dab
+            # the dab probe proved lands.
+            self._interruptible_sleep(
+                self._stroke_gap(settings.delay_between_strokes_seconds),
+                epoch=epoch,
+                check_focus=True,
+            )
+            self._checkpoint(epoch=epoch, check_focus=True)
+            self._mouse_down(epoch)
+            try:
+                self._interruptible_sleep(
+                    self._press_hold_seconds(settings), epoch=epoch, check_focus=True
+                )
+            finally:
+                self.input.mouse_up(MouseButton.LEFT)
 
     def _line_stroke(
         self,
