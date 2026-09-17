@@ -754,6 +754,11 @@ class _Job:
     # Texels an interim audit has refilled, so the next audit can say how
     # many of its holes are refills that did not stick.
     refilled: Any = None
+    # How many times an audit has refilled each cell (plan shape), and the
+    # cells set aside as unreachable once refills at their re-aimed pixels
+    # kept coming back bare (see Painter._set_aside_unreachable).
+    refill_attempts: Any = None
+    unreachable_cells: Any = None
     # Whether Rust's export can be read on this job: False once the lag
     # probe found it never catching up with the painting (see
     # _probe_export_lag), after which nothing on the job clicks download.
@@ -891,6 +896,9 @@ class Painter:
         # with a press on its last (see _probe_drag_ends).  False until the
         # probe proves the presses are needed and that they help.
         self._measured_drag_end_press: bool = False
+        # True while the drag-end probe lays its batches: they must be real
+        # drags, not the point presses short runs are otherwise painted as.
+        self._probing_drag_ends: bool = False
         # The bare sign's colour, from a capture this job took of it cleared.
         self._measured_bare_color: RGBColor | None = None
         # How the sign's texture is read back after the download button is
@@ -4813,6 +4821,7 @@ class Painter:
                     missing += 1
             return missing / max(1, len(expected)), color
 
+        self._probing_drag_ends = True
         try:
             first_row = grid.rows // 3
             plain, color = batch(first_row, None)
@@ -4848,6 +4857,8 @@ class Painter:
             LOGGER.warning(
                 "The drag-end probe could not run (%s); drags keep their plain ends", exc
             )
+        finally:
+            self._probing_drag_ends = False
 
     def _probe_drag_rate(self, job: _Job) -> None:
         """Measure how fast a long drag may run and still paint every texel.
@@ -6859,6 +6870,64 @@ class Painter:
                 ] = max(1, int(stroke.pixel_count))
         return length
 
+    # A cell refilled this many times at re-aimed pixels and bare each time
+    # has no cursor pixel that reaches it (a DPI-scaled display reads the
+    # cursor in logical pixels coarser than a fine sign's texels); pressing
+    # it again at every audit only costs time.  Live (2026-09-16): ~2,000
+    # such cells were refilled at each of ~60 audits and 5 final passes.
+    _MAX_REFILL_ATTEMPTS = 2
+
+    def _set_aside_unreachable(self, job: _Job, miss: Any, where: str) -> Any:
+        """Drop from ``miss`` the cells whose refills never took; count the rest.
+
+        Every cell left in the returned mask is about to be refilled once
+        more, so its attempt count goes up; a cell at the limit joins
+        ``job.unreachable_cells`` and is reported once with the total.
+        """
+
+        import numpy as np
+
+        miss = np.asarray(miss, dtype=np.bool_)
+        if job is None:
+            return miss
+        if job.unreachable_cells is not None:
+            miss = miss & ~job.unreachable_cells
+        if job.refill_attempts is None:
+            job.refill_attempts = np.zeros(miss.shape, dtype=np.int32)
+        exhausted = miss & (job.refill_attempts >= self._MAX_REFILL_ATTEMPTS)
+        if exhausted.any():
+            job.unreachable_cells = (
+                exhausted if job.unreachable_cells is None else job.unreachable_cells | exhausted
+            )
+            miss = miss & ~exhausted
+            LOGGER.warning(
+                "%s: %d cells refilled %d times at re-aimed pixels and bare each "
+                "time are set aside as unreachable from any cursor pixel (%d on "
+                "this sign so far, %.2f%% of it)",
+                where,
+                int(exhausted.sum()),
+                self._MAX_REFILL_ATTEMPTS,
+                int(job.unreachable_cells.sum()),
+                100.0 * float(job.unreachable_cells.sum()) / max(1, job.unreachable_cells.size),
+            )
+        job.refill_attempts[miss] += 1
+        return miss
+
+    def _report_unreachable(self, job: _Job) -> None:
+        """Say once, at the end, how much of the sign no cursor pixel reached."""
+
+        cells = job.unreachable_cells
+        if cells is None or not int(cells.sum()):
+            return
+        LOGGER.warning(
+            "%d texels (%.2f%% of the sign) could not be reached from any cursor "
+            "pixel after %d refills each and are left bare; a display at 100%% "
+            "scaling or a closer stand gives every texel a pixel",
+            int(cells.sum()),
+            100.0 * float(cells.sum()) / max(1, cells.size),
+            self._MAX_REFILL_ATTEMPTS,
+        )
+
     def _interim_audit(self, job: _Job, groups_done: int, layers: Any) -> bool:
         """Read the export mid-paint and refill the holes in what is final.
 
@@ -6919,6 +6988,12 @@ class Painter:
                     job.refilled = job.refilled | miss
                 else:
                     job.refilled = miss.copy()
+            miss = self._set_aside_unreachable(
+                job, miss, f"Interim audit after {groups_done} colors"
+            )
+            count = int(miss.sum())
+            if count == 0:
+                return False
             repaint = touch_up_plan(miss, indices, palette)
             LOGGER.info(
                 "Interim audit after %d colors: %d missed cells - %d under lone "
@@ -7075,6 +7150,7 @@ class Painter:
         native = self._aiming(job, plan).native
         previous_targets: Any = None
         previous_wrong: int | None = None
+        previous_blank: int | None = None
 
         def read_sign(why: str) -> tuple[Any, Any, SignExport | None]:
             """One reading of the sign: the exact export, or the screen."""
@@ -7134,7 +7210,26 @@ class Painter:
                         only_displaced=exact,
                     )
                 mismatch = verdict.cells
-                wrong = verdict.count
+                set_aside = 0
+                if job.unreachable_cells is not None:
+                    set_aside = int((mismatch & job.unreachable_cells).sum())
+                    mismatch = mismatch & ~job.unreachable_cells
+                if export is not None and previous_repaint is not None:
+                    # Cells this pass's export still shows bare after the
+                    # last pass pressed them count as one more failed
+                    # refill; at the limit they are set aside like the
+                    # interim audits' (the attempt count is raised again
+                    # when the repaint below is planned, so undo one here).
+                    stubborn = mismatch & previous_repaint
+                    if stubborn.any():
+                        before_mask = mismatch.copy()
+                        mismatch = self._set_aside_unreachable(
+                            job, mismatch, f"Verification audit {audit_number}"
+                        )
+                        job.refill_attempts[mismatch] -= 1
+                        set_aside += int((before_mask & ~mismatch).sum())
+                wrong = int(mismatch.sum())
+                blank_left = max(0, int(verdict.blank) - set_aside)
                 LOGGER.info(
                     "Verification audit %d read %d blank, %d unexplained and %d "
                     "wrong-color cells of %d%s",
@@ -7155,11 +7250,12 @@ class Painter:
                         verdict.discarded,
                     )
                 if wrong == 0:
-                    if verdict.wrong_color:
+                    if verdict.wrong_color or set_aside:
                         message = "Verified: no holes left on the sign"
                     else:
                         message = "Verified: the sign matches the plan"
                     LOGGER.info("Verification audit %d: %s", audit_number, message)
+                    self._report_unreachable(job)
                     self._update_progress_state(PainterState.RUNNING, message)
                     record_touch_up()
                     return
@@ -7167,21 +7263,27 @@ class Painter:
                 if exact:
                     # A refill of exact one-texel presses can only leave a
                     # hole when the game dropped a press; give it the room
-                    # to refill those too, as long as each pass gains.
+                    # to refill those too, as long as each pass gains - and
+                    # gaining means fewer *holes*, the count the export is
+                    # exact about, not fewer wrong-colour cells, which
+                    # wobble from pass to pass and kept five passes going
+                    # on the same 2,102 holes live.
                     allowed_passes = max(settings.verify_passes, self._EXACT_REPAIR_PASSES)
                     if (
                         repairs >= settings.verify_passes
-                        and previous_wrong is not None
-                        and wrong >= previous_wrong
+                        and previous_blank is not None
+                        and blank_left >= previous_blank
                     ):
                         allowed_passes = repairs  # the extra passes must gain
                 previous_wrong = wrong
+                previous_blank = blank_left
                 if repairs >= allowed_passes:
                     record_touch_up()
-                    if export is not None and verdict.blank:
-                        noun = "texel" if verdict.blank == 1 else "texels"
+                    self._report_unreachable(job)
+                    if export is not None and blank_left:
+                        noun = "texel" if blank_left == 1 else "texels"
                         raise RuntimeError(
-                            f"Final verification found {verdict.blank:,} required "
+                            f"Final verification found {blank_left:,} required "
                             f"{noun} still untouched after "
                             f"{repairs} repair{'s' if repairs != 1 else ''}. "
                             "Transparent and intentionally unpainted texels were ignored."
@@ -8005,6 +8107,33 @@ class Painter:
                     self._drag_dwell_seconds(settings), epoch=epoch, check_focus=True
                 )
                 return
+            texels = self._short_run_texels(start_int, end_int, texel_pitch)
+            if texels is not None and texels <= self._short_run_dab_limit(settings):
+                # A run of two or three texels is cheaper as point presses
+                # than as a drag: a drag holds a frame at its far end (70
+                # ms) and, on a sign that drops drag ends, presses both ends
+                # besides, while a proven dab is the probed hold (24 ms live)
+                # and a gap.  Live (2026-09-16) a third of a half-resolution
+                # plan's 173k strokes were two-texel runs at ~150 ms each.
+                hold = self._press_hold_seconds(settings)
+                gap = self._stroke_gap(settings.delay_between_strokes_seconds)
+                for k in range(texels):
+                    if k > 0:
+                        self._interruptible_sleep(gap, epoch=epoch, check_focus=True)
+                        ratio = k / (texels - 1)
+                        point = (
+                            math.floor(start_int[0] + (end_int[0] - start_int[0]) * ratio + 0.5),
+                            math.floor(start_int[1] + (end_int[1] - start_int[1]) * ratio + 0.5),
+                        )
+                        self._checkpoint(epoch=epoch, check_focus=True)
+                        self._move(point, epoch)
+                        self._checkpoint(epoch=epoch, check_focus=True)
+                        self._mouse_down(epoch)
+                    self._interruptible_sleep(hold, epoch=epoch, check_focus=True)
+                    if k < texels - 1:
+                        # The last press is released by the finally below.
+                        self.input.mouse_up(MouseButton.LEFT)
+                return
             dragged = True
             if self._measured_drag_end_press:
                 # The game paints the texels whose centres the cursor's path
@@ -8090,6 +8219,52 @@ class Painter:
                 )
             finally:
                 self.input.mouse_up(MouseButton.LEFT)
+
+    # Runs of up to this many texels go down as point presses instead of a
+    # drag when the sign drops drag ends (both ends would be pressed anyway),
+    # and up to this many when it does not.
+    _SHORT_RUN_DABS_WITH_END_PRESS = 3
+    _SHORT_RUN_DABS_PLAIN = 2
+
+    def _short_run_texels(
+        self,
+        start_int: tuple[int, int],
+        end_int: tuple[int, int],
+        texel_pitch: float | None,
+    ) -> int | None:
+        """How many texels an axis-aligned run spans, or None when unknown."""
+
+        if (
+            texel_pitch is None
+            or not math.isfinite(texel_pitch)
+            or texel_pitch <= 0.0
+            or (start_int[0] != end_int[0] and start_int[1] != end_int[1])
+        ):
+            return None
+        distance = abs(end_int[0] - start_int[0]) + abs(end_int[1] - start_int[1])
+        if distance == 0:
+            return 1
+        return int(round(distance / texel_pitch)) + 1
+
+    def _short_run_dab_limit(self, settings: PainterSettings) -> int:
+        """The longest run painted as point presses on this job; 0 disables it.
+
+        Only once this sign's dab hold has been probed: at the frame-floor
+        hold two presses cost more than one drag.  The drag-end probe's own
+        batches are always drags - they measure drags.
+        """
+
+        if (
+            self._probing_drag_ends
+            or not settings.measure_press_hold
+            or self._measured_press_hold_seconds is None
+        ):
+            return 0
+        return (
+            self._SHORT_RUN_DABS_WITH_END_PRESS
+            if self._measured_drag_end_press
+            else self._SHORT_RUN_DABS_PLAIN
+        )
 
     def _line_stroke(
         self,

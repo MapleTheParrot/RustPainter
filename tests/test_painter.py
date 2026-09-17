@@ -1822,7 +1822,9 @@ def test_the_touch_up_pass_uses_the_cleared_sign_to_see_holes() -> None:
     assert painter.wait(_t(30.0))
     assert painter.state is PainterState.COMPLETED, painter.state_reason
 
-    cleared_at = next(
+    # The last clear is the one before the artwork; a failed grid probe
+    # clears once more to stamp its retry on a bare sign.
+    cleared_at = max(
         index
         for index, event in enumerate(controller.events)
         if event.kind == "mouse_down"

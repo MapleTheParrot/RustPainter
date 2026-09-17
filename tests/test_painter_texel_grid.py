@@ -2377,3 +2377,67 @@ def test_run_end_presses_hold_the_first_texel_and_press_the_last() -> None:
     painter._screen_stroke((100, 50), (140, 50), settings, epoch, texel_pitch=4.0)
     presses = [e.kind for e in controller.events if e.kind in ("mouse_down", "mouse_up")]
     assert presses == ["mouse_down", "mouse_up"], presses
+
+
+def test_short_runs_go_down_as_point_presses_once_the_hold_is_proved() -> None:
+    """A two-texel run is two proven dabs, not a drag with a frame dwell; a
+    three-texel run only once the sign drops drag ends (both ends would be
+    pressed anyway); without a proved hold every run stays a drag."""
+
+    controller = MockInputController()
+    painter = _impatient(Painter(controller))
+    settings = _settings(measure_press_hold=True)
+    epoch = painter._pause_generation_value()
+
+    def presses() -> list[tuple[str, tuple[int, int] | None]]:
+        out = []
+        position = None
+        for e in controller.events:
+            if e.kind == "move":
+                position = (e.x, e.y)
+            elif e.kind in ("mouse_down", "mouse_up"):
+                out.append((e.kind, position))
+        return out
+
+    painter._measured_press_hold_seconds = 0.0
+    painter._screen_stroke((100, 50), (104, 50), settings, epoch, texel_pitch=4.0)
+    downs = [p for k, p in presses() if k == "mouse_down"]
+    assert downs == [(100, 50), (104, 50)], presses()
+    assert presses()[1][1] == (100, 50)  # the first press is released before the move
+
+    controller.events.clear()
+    painter._screen_stroke((100, 50), (108, 50), settings, epoch, texel_pitch=4.0)
+    assert [p for k, p in presses() if k == "mouse_down"] == [(100, 50)]  # three texels: a drag
+
+    controller.events.clear()
+    painter._measured_drag_end_press = True
+    painter._screen_stroke((100, 50), (108, 50), settings, epoch, texel_pitch=4.0)
+    assert [p for k, p in presses() if k == "mouse_down"] == [(100, 50), (104, 50), (108, 50)]
+
+    controller.events.clear()
+    painter._measured_drag_end_press = False
+    painter._measured_press_hold_seconds = None  # no probe: the frame-floor hold
+    painter._screen_stroke((100, 50), (104, 50), settings, epoch, texel_pitch=4.0)
+    assert [p for k, p in presses() if k == "mouse_down"] == [(100, 50)]
+
+
+def test_cells_whose_refills_never_take_are_set_aside_after_two_tries() -> None:
+    import numpy as np
+
+    from app.painter import PainterSettings, _Job
+
+    painter = Painter(MockInputController())
+    job = _Job(_dab_plan(), object(), PainterSettings())  # type: ignore[arg-type]
+    miss = np.zeros((64, 128), dtype=bool)
+    miss[10, 20:25] = True
+    first = painter._set_aside_unreachable(job, miss, "audit 1")
+    assert first.sum() == 5 and job.unreachable_cells is None
+    second = painter._set_aside_unreachable(job, miss, "audit 2")
+    assert second.sum() == 5 and job.unreachable_cells is None
+    third = painter._set_aside_unreachable(job, miss, "audit 3")
+    assert third.sum() == 0
+    assert job.unreachable_cells is not None and job.unreachable_cells.sum() == 5
+    # A fresh hole elsewhere is still refilled.
+    miss[30, 40] = True
+    fourth = painter._set_aside_unreachable(job, miss, "audit 4")
+    assert fourth.sum() == 1 and fourth[30, 40]
