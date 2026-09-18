@@ -755,10 +755,9 @@ class _Job:
     # many of its holes are refills that did not stick.
     refilled: Any = None
     # How many times an audit has refilled each cell (plan shape), and the
-    # cells set aside as unreachable once refills at their re-aimed pixels
-    # kept coming back bare (see Painter._set_aside_unreachable).
+    # cells deferred to final verification after repeated unsuccessful refills.
     refill_attempts: Any = None
-    unreachable_cells: Any = None
+    deferred_refill_cells: Any = None
     # Whether Rust's export can be read on this job: False once the lag
     # probe found it never catching up with the painting (see
     # _probe_export_lag), after which nothing on the job clicks download.
@@ -3514,9 +3513,9 @@ class Painter:
         strokes, and the refills themselves did not all stick; and a 512x257
         plan painted with its 5-cell bands (2026-09-07) left 6,800 texels
         bare and 8,000 half-covered along every band seam, which three
-        screen-read touch-ups could neither see nor fill.  A plan within a
-        texel or two of the grid keeps its own count, which the aim maps
-        one-to-one; any other is resampled onto the grid's texels.
+        screen-read touch-ups could neither see nor fill. Every plan is
+        resampled onto the measured grid's texels so the export and the plan
+        have identical dimensions.
 
         Idempotent, so every path to the artwork calls it; a resumed job's
         place is remapped from its plan's strokes to the rows.
@@ -3527,18 +3526,9 @@ class Painter:
             return
         self._find_unreachable_edges(job, grid)
         plan = job.plan
-        if (
-            not grid.swept
-            and abs(plan.width - grid.columns) <= self._PLAN_GRID_SLOP_TEXELS
-            and abs(plan.height - grid.rows) <= self._PLAN_GRID_SLOP_TEXELS
-        ):
-            # A texel or two off: one-to-one, not stretched (see _aiming).
-            columns, rows = plan.width, plan.height
-        else:
-            # Any other plan - a coarser preset, or one made for the texture
-            # the frame turned out to hide part of - is resampled onto the
-            # grid, every texel taking its cell's final colour.
-            columns, rows = grid.columns, grid.rows
+        # Painting and export verification must share exactly the same grid.
+        # Even a one-row mismatch otherwise disables every export audit.
+        columns, rows = grid.columns, grid.rows
         blocked = bool(job.unreachable_columns or job.unreachable_rows)
         if is_native(plan, columns, rows) and (not blocked or job.stroke_origins is not None):
             return
@@ -6870,19 +6860,16 @@ class Painter:
                 ] = max(1, int(stroke.pixel_count))
         return length
 
-    # A cell refilled this many times at re-aimed pixels and bare each time
-    # has no cursor pixel that reaches it (a DPI-scaled display reads the
-    # cursor in logical pixels coarser than a fine sign's texels); pressing
-    # it again at every audit only costs time.  Live (2026-09-16): ~2,000
-    # such cells were refilled at each of ~60 audits and 5 final passes.
+    # Bound repeated interim work; final verification still checks every cell.
+    # Failed attempts alone do not prove that a texel is unreachable.
     _MAX_REFILL_ATTEMPTS = 2
 
-    def _set_aside_unreachable(self, job: _Job, miss: Any, where: str) -> Any:
+    def _limit_interim_refills(self, job: _Job, miss: Any, where: str) -> Any:
         """Drop from ``miss`` the cells whose refills never took; count the rest.
 
         Every cell left in the returned mask is about to be refilled once
         more, so its attempt count goes up; a cell at the limit joins
-        ``job.unreachable_cells`` and is reported once with the total.
+        ``job.deferred_refill_cells`` and is reported once with the total.
         """
 
         import numpy as np
@@ -6890,43 +6877,28 @@ class Painter:
         miss = np.asarray(miss, dtype=np.bool_)
         if job is None:
             return miss
-        if job.unreachable_cells is not None:
-            miss = miss & ~job.unreachable_cells
+        if job.deferred_refill_cells is not None:
+            miss = miss & ~job.deferred_refill_cells
         if job.refill_attempts is None:
             job.refill_attempts = np.zeros(miss.shape, dtype=np.int32)
         exhausted = miss & (job.refill_attempts >= self._MAX_REFILL_ATTEMPTS)
         if exhausted.any():
-            job.unreachable_cells = (
-                exhausted if job.unreachable_cells is None else job.unreachable_cells | exhausted
+            job.deferred_refill_cells = (
+                exhausted if job.deferred_refill_cells is None else job.deferred_refill_cells | exhausted
             )
             miss = miss & ~exhausted
             LOGGER.warning(
                 "%s: %d cells refilled %d times at re-aimed pixels and bare each "
-                "time are set aside as unreachable from any cursor pixel (%d on "
+                "time are deferred to final verification (%d on "
                 "this sign so far, %.2f%% of it)",
                 where,
                 int(exhausted.sum()),
                 self._MAX_REFILL_ATTEMPTS,
-                int(job.unreachable_cells.sum()),
-                100.0 * float(job.unreachable_cells.sum()) / max(1, job.unreachable_cells.size),
+                int(job.deferred_refill_cells.sum()),
+                100.0 * float(job.deferred_refill_cells.sum()) / max(1, job.deferred_refill_cells.size),
             )
         job.refill_attempts[miss] += 1
         return miss
-
-    def _report_unreachable(self, job: _Job) -> None:
-        """Say once, at the end, how much of the sign no cursor pixel reached."""
-
-        cells = job.unreachable_cells
-        if cells is None or not int(cells.sum()):
-            return
-        LOGGER.warning(
-            "%d texels (%.2f%% of the sign) could not be reached from any cursor "
-            "pixel after %d refills each and are left bare; a display at 100%% "
-            "scaling or a closer stand gives every texel a pixel",
-            int(cells.sum()),
-            100.0 * float(cells.sum()) / max(1, cells.size),
-            self._MAX_REFILL_ATTEMPTS,
-        )
 
     def _interim_audit(self, job: _Job, groups_done: int, layers: Any) -> bool:
         """Read the export mid-paint and refill the holes in what is final.
@@ -6988,7 +6960,7 @@ class Painter:
                     job.refilled = job.refilled | miss
                 else:
                     job.refilled = miss.copy()
-            miss = self._set_aside_unreachable(
+            miss = self._limit_interim_refills(
                 job, miss, f"Interim audit after {groups_done} colors"
             )
             count = int(miss.sum())
@@ -7039,9 +7011,9 @@ class Painter:
         batches (:meth:`_touch_up_probe_batches`) so a stamp that cannot land
         is corrected within a batch rather than after the whole pass.  Every
         repaint is audited, including the final allowed
-        one; a clean capture or an implausible one ends the loop. With a Rust
-        export, covered texels that remain untouched after the repair budget
-        are an error. Plan-uncovered (for example transparent) texels are never
+        one. An unreliable capture or unresolved screen mismatches are
+        reported as verification failures. With a Rust export, covered texels
+        that remain untouched after the repair budget are an error. Plan-uncovered (for example transparent) texels are never
         part of that verdict.
         """
 
@@ -7149,7 +7121,6 @@ class Painter:
 
         native = self._aiming(job, plan).native
         previous_targets: Any = None
-        previous_wrong: int | None = None
         previous_blank: int | None = None
 
         def read_sign(why: str) -> tuple[Any, Any, SignExport | None]:
@@ -7210,26 +7181,8 @@ class Painter:
                         only_displaced=exact,
                     )
                 mismatch = verdict.cells
-                set_aside = 0
-                if job.unreachable_cells is not None:
-                    set_aside = int((mismatch & job.unreachable_cells).sum())
-                    mismatch = mismatch & ~job.unreachable_cells
-                if export is not None and previous_repaint is not None:
-                    # Cells this pass's export still shows bare after the
-                    # last pass pressed them count as one more failed
-                    # refill; at the limit they are set aside like the
-                    # interim audits' (the attempt count is raised again
-                    # when the repaint below is planned, so undo one here).
-                    stubborn = mismatch & previous_repaint
-                    if stubborn.any():
-                        before_mask = mismatch.copy()
-                        mismatch = self._set_aside_unreachable(
-                            job, mismatch, f"Verification audit {audit_number}"
-                        )
-                        job.refill_attempts[mismatch] -= 1
-                        set_aside += int((before_mask & ~mismatch).sum())
                 wrong = int(mismatch.sum())
-                blank_left = max(0, int(verdict.blank) - set_aside)
+                blank_left = int(verdict.blank)
                 LOGGER.info(
                     "Verification audit %d read %d blank, %d unexplained and %d "
                     "wrong-color cells of %d%s",
@@ -7250,12 +7203,11 @@ class Painter:
                         verdict.discarded,
                     )
                 if wrong == 0:
-                    if verdict.wrong_color or set_aside:
+                    if verdict.wrong_color:
                         message = "Verified: no holes left on the sign"
                     else:
                         message = "Verified: the sign matches the plan"
                     LOGGER.info("Verification audit %d: %s", audit_number, message)
-                    self._report_unreachable(job)
                     self._update_progress_state(PainterState.RUNNING, message)
                     record_touch_up()
                     return
@@ -7275,11 +7227,9 @@ class Painter:
                         and blank_left >= previous_blank
                     ):
                         allowed_passes = repairs  # the extra passes must gain
-                previous_wrong = wrong
                 previous_blank = blank_left
                 if repairs >= allowed_passes:
                     record_touch_up()
-                    self._report_unreachable(job)
                     if export is not None and blank_left:
                         noun = "texel" if blank_left == 1 else "texels"
                         raise RuntimeError(
@@ -7296,13 +7246,11 @@ class Painter:
                             repairs,
                         )
                         return
-                    LOGGER.warning(
-                        "Final verification still found %d cells wrong after %d "
-                        "repairs; no exact untouched-texel verdict was available",
-                        wrong,
-                        repairs,
+                    raise RuntimeError(
+                        f"Final verification still found {wrong:,} suspect cells after "
+                        f"{repairs} repairs. Exact texture verification was unavailable; "
+                        "the painting could not be verified as complete."
                     )
-                    return
                 if export is None and wrong > covered * UNRELIABLE_CAPTURE_FRACTION:
                     LOGGER.warning(
                         "Verification read %d of %d cells as wrong; the capture "
@@ -7311,7 +7259,10 @@ class Painter:
                         wrong,
                         covered,
                     )
-                    return
+                    raise RuntimeError(
+                        "The final screen capture is unreliable; the painting "
+                        "could not be verified as complete."
+                    )
                 if previous_repaint is not None and not exact and (
                     not native or export is None or audit_number >= 3
                 ):

@@ -49,6 +49,9 @@ def _settings(**overrides: object) -> PainterSettings:
         # off the panel, capture the screen; the tests that exercise them
         # turn them on against a simulated sign.
         "confirm_strokes": False,
+        # These input/control tests do not simulate a painted sign. Tests
+        # exercising verification explicitly opt in with a sign capture.
+        "verify_passes": 0,
     }
     values.update(overrides)
     return PainterSettings(**values)  # type: ignore[arg-type]
@@ -2005,7 +2008,9 @@ def test_with_sizing_off_the_sign_before_painting_is_the_bare_reference() -> Non
         _settings(apply_brush_size=False, verify_passes=1),
     )
     assert painter.wait(_t(30.0))
-    assert painter.state is PainterState.COMPLETED, painter.state_reason
+    # The simulated capture never becomes a successfully repaired sign.
+    assert painter.state is PainterState.ERROR, painter.state_reason
+    assert '512 suspect cells' in painter.state_reason
 
     presses = _press_points_on(controller, canvas)
     touch_ups = presses[32:]
@@ -2398,7 +2403,9 @@ def test_resuming_at_the_end_paints_nothing_and_goes_straight_to_touch_up() -> N
         plan, profile, _settings(apply_brush_size=False, verify_passes=1), start_stroke=6
     )
     assert painter.wait(_t(10.0))
-    assert painter.state is PainterState.COMPLETED, painter.state_reason
+    # The simulated capture never becomes a successfully repaired sign.
+    assert painter.state is PainterState.ERROR, painter.state_reason
+    assert 'final screen capture is unreliable' in painter.state_reason
     assert painter.progress.completed_strokes == 6
     # No artwork stroke went down before the verification pass looked.
     assert _canvas_clicks(controller, profile.canvas) == []

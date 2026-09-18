@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 
+import pytest
 import numpy as np
 from PIL import Image
 
@@ -224,7 +225,8 @@ def test_verification_repaints_exactly_the_cells_that_came_out_wrong() -> None:
     assert len(spans) == 57
 
 
-def test_final_export_refuses_success_while_a_required_texel_is_untouched() -> None:
+@pytest.mark.parametrize("deferred", [False, True])
+def test_final_export_refuses_success_while_a_required_texel_is_untouched(monkeypatch, deferred) -> None:
     """One repair includes a second audit; it is not assumed to have landed."""
 
     plan = _two_band_plan()
@@ -252,6 +254,18 @@ def test_final_export_refuses_success_while_a_required_texel_is_untouched() -> N
         ),
     )
     painter.use_export_reader(lambda: export)
+    if deferred:
+        verify = painter._verify_and_touch_up
+
+        def verify_deferred(job):
+            # Exhaust the interim budget before the final check. These holes
+            # must still fail verification if repair never reaches them.
+            for _ in range(3):
+                painter._limit_interim_refills(job, ~painted, "test interim")
+            assert job.deferred_refill_cells[1, 2]
+            verify(job)
+
+        monkeypatch.setattr(painter, "_verify_and_touch_up", verify_deferred)
     settings = PainterSettings(
         countdown_seconds=0.0,
         mouse_down_duration_seconds=0.0,
@@ -878,3 +892,38 @@ def test_classify_export_without_recolor_repaints_only_holes() -> None:
     assert verdict.blank == 1 and verdict.wrong_color == 1
     assert verdict.cells[2, 1] and not verdict.cells[3, 6]
     assert int(verdict.cells.sum()) == 1
+
+
+@pytest.mark.parametrize("missing_count", [1, 48])
+def test_unresolved_or_unreliable_screen_verification_cannot_complete(monkeypatch, missing_count):
+    from app.verification import Mismatch
+
+    plan = _two_band_plan()
+    profile = CalibrationProfile.new(
+        "Screen verification failure",
+        canvas=ScreenRect(200, 150, 800, 600),
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
+    )
+    painter = Painter(
+        _RealishInputController(),
+        screen_capture=lambda rect: Image.new("RGB", (rect.width, rect.height)),
+    )
+    painter.configure(plan, profile, PainterSettings(verify_passes=1))
+    job = painter._job
+    assert job is not None
+    missing = np.zeros((6, 8), dtype=bool)
+    missing.flat[:missing_count] = True
+    verdict = Mismatch(missing, missing_count, 0, 0)
+    monkeypatch.setattr("app.verification.classify_cells", lambda *a, **kw: verdict)
+    monkeypatch.setattr(painter, "_export_sign", lambda *a, **kw: None)
+    for name in ("_move", "_checkpoint", "_interruptible_sleep"):
+        monkeypatch.setattr(painter, name, lambda *a, **kw: None)
+    repairs = []
+    monkeypatch.setattr(painter, "_execute_plan", lambda *a, **kw: repairs.append(kw["plan"]))
+    monkeypatch.setattr(
+        painter, "_touch_up_probe_batches",
+        lambda job, mismatch, indices, palette, sampled, **kw: (mismatch, sampled),
+    )
+    with pytest.raises(RuntimeError, match="could not be verified as complete"):
+        painter._verify_and_touch_up(job)
+    assert len(repairs) == (1 if missing_count == 1 else 0)

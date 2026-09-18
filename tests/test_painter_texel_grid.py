@@ -1380,7 +1380,11 @@ def test_a_touch_up_only_job_raises_the_brush_for_holes_that_survive_a_pass() ->
         start_stroke=plan.stroke_count,
     )
     assert touch_up.wait(120.0)
-    assert touch_up.state is PainterState.COMPLETED, touch_up.state_reason
+    # The screen classifier still reports suspect cells after these repairs.
+    # Even if the simulator says the coverage is complete, the painter has
+    # no exact export to prove that and must report verification failure.
+    assert touch_up.state is PainterState.ERROR, touch_up.state_reason
+    assert "could not be verified as complete" in touch_up.state_reason
     # Pass 1 repainted at the smallest brush and missed; pass 2 raised it to
     # 1.25 and missed; pass 3 raised it to 1.5, which lands.
     assert touch_up.measured_detail_size == pytest.approx(1.5)
@@ -2123,8 +2127,8 @@ def test_a_resumed_session_planned_at_another_texel_count_carries_on_resampled()
     assert not any(profile.clear_button.contains(*p) for p in positions)
 
 
-def test_every_plan_on_a_measured_grid_is_laid_out_as_texel_rows() -> None:
-    """A plan a texel or two off the grid keeps its count and maps one-to-one;
+def test_every_plan_on_a_measured_grid_is_laid_out_as_texel_rows(monkeypatch) -> None:
+    """A plan a texel or two off the grid is resampled to match exports;
     a coarser plan (a lower preset) and a finer one (planned for the texture
     the frame hides part of) are both resampled onto the grid's texels - no
     plan is stretched with its bands, and none is refused.  Live (ornate
@@ -2152,7 +2156,8 @@ def test_every_plan_on_a_measured_grid_is_laid_out_as_texel_rows() -> None:
     )
     for size, expected in (
         ((128, 64), (128, 64)),
-        ((127, 63), (127, 63)),  # a texel off: one-to-one, its own count
+        ((127, 63), (128, 64)),  # even a one-texel difference must match exports
+        ((128, 65), (128, 64)),  # regression: plan one row taller than export
         ((64, 32), (128, 64)),  # a coarser preset
         ((100, 50), (128, 64)),
         ((140, 70), (128, 64)),  # finer than the sign shows
@@ -2167,6 +2172,18 @@ def test_every_plan_on_a_measured_grid_is_laid_out_as_texel_rows() -> None:
         assert is_native(job.plan, *expected), size
         assert job.stroke_origins is not None and len(job.stroke_origins) == job.plan.stroke_count
         assert job.original_total == 2
+        # The reconciled plan must accept exact verification, including when
+        # calibration trimmed just one row from the original dimensions.
+        import numpy as np
+        from app.sign_export import SignExport
+
+        export = SignExport(
+            rgb=np.zeros((64, 128, 3), dtype=np.float32),
+            painted=np.ones((64, 128), dtype=bool),
+            source="simulated",
+        )
+        monkeypatch.setattr(painter, "_export_texture", lambda *a, **kw: export)
+        assert painter._export_sign(job, 0, why="regression") is export
 
     # Without a grid the plan is left as it is: the brush-model aim stretches it.
     painter.configure(PaintPlan(64, 32, groups), profile, _settings())
@@ -2421,7 +2438,7 @@ def test_short_runs_go_down_as_point_presses_once_the_hold_is_proved() -> None:
     assert [p for k, p in presses() if k == "mouse_down"] == [(100, 50)]
 
 
-def test_cells_whose_refills_never_take_are_set_aside_after_two_tries() -> None:
+def test_repeated_interim_refills_are_deferred_to_final_verification() -> None:
     import numpy as np
 
     from app.painter import PainterSettings, _Job
@@ -2430,14 +2447,14 @@ def test_cells_whose_refills_never_take_are_set_aside_after_two_tries() -> None:
     job = _Job(_dab_plan(), object(), PainterSettings())  # type: ignore[arg-type]
     miss = np.zeros((64, 128), dtype=bool)
     miss[10, 20:25] = True
-    first = painter._set_aside_unreachable(job, miss, "audit 1")
-    assert first.sum() == 5 and job.unreachable_cells is None
-    second = painter._set_aside_unreachable(job, miss, "audit 2")
-    assert second.sum() == 5 and job.unreachable_cells is None
-    third = painter._set_aside_unreachable(job, miss, "audit 3")
+    first = painter._limit_interim_refills(job, miss, "audit 1")
+    assert first.sum() == 5 and job.deferred_refill_cells is None
+    second = painter._limit_interim_refills(job, miss, "audit 2")
+    assert second.sum() == 5 and job.deferred_refill_cells is None
+    third = painter._limit_interim_refills(job, miss, "audit 3")
     assert third.sum() == 0
-    assert job.unreachable_cells is not None and job.unreachable_cells.sum() == 5
+    assert job.deferred_refill_cells is not None and job.deferred_refill_cells.sum() == 5
     # A fresh hole elsewhere is still refilled.
     miss[30, 40] = True
-    fourth = painter._set_aside_unreachable(job, miss, "audit 4")
+    fourth = painter._limit_interim_refills(job, miss, "audit 4")
     assert fourth.sum() == 1 and fourth[30, 40]
