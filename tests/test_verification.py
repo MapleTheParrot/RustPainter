@@ -289,6 +289,77 @@ def test_final_export_refuses_success_while_a_required_texel_is_untouched(monkey
     assert painter.touch_up_timing.passes == 2
 
 
+def test_resume_on_a_full_texture_grid_repairs_only_export_confirmed_holes(monkeypatch) -> None:
+    """A finished session can repair itself without clearing or re-anchoring.
+
+    The stored grid already spans the catalogued texture one-to-one.  Its
+    first export is therefore exact even though a resumed job cannot paint
+    anchor dots.  Fine-cell color readings remain unsafe: only transparent
+    required texels are repainted, and the screen-only dab probe is skipped.
+    """
+
+    from app.texel_grid import TexelGridModel
+
+    plan = _two_band_plan()
+    profile = CalibrationProfile.new(
+        "Full-texture resume",
+        canvas=ScreenRect(200, 150, 12, 9),  # 1.5 screen pixels per texel
+        hex_color_box=ScreenRect(1200, 60, 80, 24),
+        download_button=ScreenRect(1400, 400, 30, 30),
+    )
+    profile.metadata["sign_texture_size"] = [8, 6]
+    grid = TexelGridModel(
+        columns=8,
+        rows=6,
+        pitch_x=1.5,
+        pitch_y=1.5,
+        origin_x=200.0,
+        origin_y=150.0,
+    )
+    profile.metadata["texel_grid"] = grid.to_dict()
+
+    rgb = np.empty((6, 8, 3), dtype=np.float32)
+    rgb[:3] = RED
+    rgb[3:] = BLUE
+    first_rgb = rgb.copy()
+    first_rgb[4, 6] = RED  # decisively wrong, but unsafe to recolor at this pitch
+    first_painted = np.ones((6, 8), dtype=bool)
+    first_painted[1, 2] = False
+    exports = iter(
+        (
+            SignExport(first_rgb, first_painted, "first"),
+            SignExport(rgb, np.ones((6, 8), dtype=bool), "clean"),
+        )
+    )
+
+    painter = Painter(_RealishInputController())
+    painter.configure(plan, profile, PainterSettings(verify_passes=1))
+    job = painter._job
+    assert job is not None
+    painter._adopt_stored_texel_grid(job)
+    assert job.texel_grid is not None and not job.texel_grid.anchored
+
+    repairs = []
+    monkeypatch.setattr(painter, "_export_sign", lambda *a, **kw: next(exports))
+    monkeypatch.setattr(
+        painter, "_execute_plan", lambda _job, *a, **kw: repairs.append(kw["plan"])
+    )
+    monkeypatch.setattr(painter, "_learn_cell_nudges", lambda *a, **kw: None)
+
+    def screen_probe_forbidden(*_args, **_kwargs):
+        pytest.fail("A same-size texture export must not fall back to the screen dab probe")
+
+    monkeypatch.setattr(painter, "_touch_up_probe_batches", screen_probe_forbidden)
+    painter._verify_and_touch_up(job)
+
+    assert len(repairs) == 1
+    repaired, repaired_palette = plan_expectations(repairs[0])
+    assert int((repaired >= 0).sum()) == 1
+    assert repaired[1, 2] == 0
+    assert tuple(repaired_palette[0]) == RED
+    assert repaired[4, 6] == -1
+
+
 def test_lighting_normalization_recovers_a_globally_shifted_capture() -> None:
     """A lit sign compresses and tints everything; verification must see past it.
 

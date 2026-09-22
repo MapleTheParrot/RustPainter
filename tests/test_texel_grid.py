@@ -509,6 +509,53 @@ def test_export_anchor_places_a_right_count_by_its_offset_and_survives_drops() -
     assert TexelGridModel.from_dict(grid.to_dict()) == grid
 
 
+def test_a_full_size_grid_offset_over_the_texture_edge_is_clipped_and_anchored() -> None:
+    """Regression for the Light-Up XXL run of 2026-09-21.
+
+    The measured grid and texture were both 1024x512, but the anchor placed
+    grid row zero at texture row one.  Anchoring all 512 rows raised before
+    export verification, so a five-hour job painted and repaired from the
+    screen while 17,558 required texels stayed transparent.
+    """
+
+    from dataclasses import replace
+
+    grid = _anchor_grid(1024, 512)
+    grid = replace(
+        grid,
+        aim_map_x=(3.0, 0.5, 0.01, 0.0),
+        aim_map_y=(4.0, 0.6, 0.02, 0.0),
+        aim_nudge_x=tuple(float(i % 2) for i in range(1024)),
+        aim_nudge_y=tuple(float(i % 3) for i in range(512)),
+        aim_nudge_x_far=tuple(float(i % 2) for i in range(1024)),
+        aim_nudge_y_far=tuple(float(i % 3) for i in range(512)),
+    )
+
+    clipped = grid.clipped_to_texture(1024, 512, 0, 1)
+
+    assert clipped.anchored
+    assert (clipped.columns, clipped.rows) == (1024, 511)
+    assert clipped.texture_size == (1024, 512)
+    assert (clipped.texture_offset_x, clipped.texture_offset_y) == (0, 1)
+    assert clipped.origin_y == pytest.approx(grid.origin_y)
+    assert clipped.aim_origin_y == pytest.approx(grid.aim_origin_y)
+    assert clipped.aim_nudge_y == grid.aim_nudge_y[:511]
+    assert clipped.aim_nudge_y_far == grid.aim_nudge_y_far[:511]
+    # No low-side indices were removed, so the inverse maps retain their
+    # index-zero intercepts.
+    assert clipped.aim_map_x == grid.aim_map_x
+    assert clipped.aim_map_y == grid.aim_map_y
+
+    # The mirror image: an offset of -1 drops old row zero and shifts every
+    # screen/index mapping so new row zero still aims at old row one.
+    low = grid.clipped_to_texture(1024, 512, 0, -1)
+    assert (low.rows, low.texture_offset_y) == (511, 0)
+    assert low.origin_y == pytest.approx(grid.origin_y + grid.pitch_y)
+    assert low.aim_origin_y == pytest.approx(grid.aim_origin_y + grid.aim_pitch_y)
+    assert low.aim_map_y[0] == pytest.approx(grid.aim_map_y[0] - 1.0)
+    assert low.aim_nudge_y == grid.aim_nudge_y[1:]
+
+
 def test_export_anchor_tells_a_lagging_export_from_a_miscounted_grid() -> None:
     import numpy as np
 

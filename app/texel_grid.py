@@ -1068,6 +1068,78 @@ class TexelGridModel:
             texture_offset_y=int(offset_y),
         )
 
+    def clipped_to_texture(
+        self,
+        texture_columns: int,
+        texture_rows: int,
+        offset_x: int,
+        offset_y: int,
+    ) -> "TexelGridModel":
+        """Place this grid in a texture, dropping only indices outside it.
+
+        An otherwise correct edge count can include a texel hidden past one
+        side of the texture.  For example, a 512-row grid whose first visible
+        row is texture row 1 has only rows 0..510 addressable: blindly
+        anchoring all 512 rows at offset 1 is invalid.  Keep the intersection
+        of the grid and texture instead, shifting every screen/cursor mapping
+        so new index zero still addresses the same old texel.
+
+        Both axes are clipped in one replacement.  That matters when a grid
+        carries an old anchor: changing just one dimension first could make
+        the dataclass validate the still-stale other axis and reject the
+        repair before it gets a chance to update both.
+        """
+
+        from dataclasses import replace
+
+        texture_columns = int(texture_columns)
+        texture_rows = int(texture_rows)
+        offset_x = int(offset_x)
+        offset_y = int(offset_y)
+        if texture_columns < 2 or texture_rows < 2:
+            raise ValueError("A texture needs at least two texels each way")
+
+        x_first = max(0, -offset_x)
+        y_first = max(0, -offset_y)
+        x_stop = min(self.columns, texture_columns - offset_x)
+        y_stop = min(self.rows, texture_rows - offset_y)
+        columns = x_stop - x_first
+        rows = y_stop - y_first
+        if columns < 2 or rows < 2:
+            raise ValueError("The grid and texture overlap by fewer than two texels")
+
+        def shifted_map(
+            mapping: tuple[float, float, float, float], first: int
+        ) -> tuple[float, float, float, float]:
+            if mapping[1] == 0.0:
+                return mapping
+            return (mapping[0] - first, mapping[1], mapping[2], mapping[3])
+
+        def clipped(values: tuple[Any, ...], first: int, stop: int) -> tuple[Any, ...]:
+            return values[first:stop] if values else ()
+
+        return replace(
+            self,
+            columns=columns,
+            rows=rows,
+            origin_x=self.origin_x + x_first * self.pitch_x,
+            origin_y=self.origin_y + y_first * self.pitch_y,
+            aim_origin_x=self.aim_origin_x + x_first * self.aim_pitch_x,
+            aim_origin_y=self.aim_origin_y + y_first * self.aim_pitch_y,
+            aim_map_x=shifted_map(self.aim_map_x, x_first),
+            aim_map_y=shifted_map(self.aim_map_y, y_first),
+            aim_nudge_x=clipped(self.aim_nudge_x, x_first, x_stop),
+            aim_nudge_y=clipped(self.aim_nudge_y, y_first, y_stop),
+            aim_nudge_x_far=clipped(self.aim_nudge_x_far, x_first, x_stop),
+            aim_nudge_y_far=clipped(self.aim_nudge_y_far, y_first, y_stop),
+            aim_columns=clipped(self.aim_columns, x_first, x_stop),
+            aim_rows=clipped(self.aim_rows, y_first, y_stop),
+            texture_columns=texture_columns,
+            texture_rows=texture_rows,
+            texture_offset_x=offset_x + x_first,
+            texture_offset_y=offset_y + y_first,
+        )
+
     def reindexed(
         self,
         *,

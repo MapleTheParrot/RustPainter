@@ -3806,38 +3806,24 @@ class Painter:
                     # "rows must lie inside the texture's" and cost the job
                     # its exports).  Such an axis is laid again from the
                     # export's placement and trimmed to the texture.
-                    placed = grid
-                    offset_x, offset_y = anchor.offset_x, anchor.offset_y
-                    if offset_x < 0 or offset_x + grid.columns > export.columns:
-                        placed = placed.reindexed(
-                            axis="x",
-                            intercept=float(offset_x),
-                            slope=1.0,
-                            canvas=self._visible_extent(job, grid),
-                            texture_count=export.columns,
-                        )
-                        offset_x = placed.texture_offset_x
-                    if offset_y < 0 or offset_y + grid.rows > export.rows:
-                        placed = placed.reindexed(
-                            axis="y",
-                            intercept=float(offset_y),
-                            slope=1.0,
-                            canvas=self._visible_extent(job, grid),
-                            texture_count=export.rows,
-                        )
-                        offset_y = placed.texture_offset_y
+                    placed = grid.clipped_to_texture(
+                        export.columns,
+                        export.rows,
+                        anchor.offset_x,
+                        anchor.offset_y,
+                    )
                     if placed is not grid:
-                        LOGGER.warning(
-                            "The export places the %dx%d grid past the %dx%d texture's "
-                            "edge; trimmed to %dx%d texels inside it",
-                            grid.columns,
-                            grid.rows,
-                            export.columns,
-                            export.rows,
-                            placed.columns,
-                            placed.rows,
-                        )
-                    placed = placed.anchored_to(export.columns, export.rows, offset_x, offset_y)
+                        if (placed.columns, placed.rows) != (grid.columns, grid.rows):
+                            LOGGER.warning(
+                                "The export places the %dx%d grid past the %dx%d texture's "
+                                "edge; trimmed to %dx%d texels inside it",
+                                grid.columns,
+                                grid.rows,
+                                export.columns,
+                                export.rows,
+                                placed.columns,
+                                placed.rows,
+                            )
                     job.texel_grid = placed
                     with self._condition:
                         self._measured_texel_grid = placed
@@ -7055,15 +7041,33 @@ class Painter:
         # the neighbours it was read from.
         cell_pixels = min(canvas.width / plan.width, canvas.height / plan.height)
         overshoot = self._detail_brush_overshoot(job)
-        # Texel-exact: a map swept pixel by pixel, or a grid Rust's export
-        # placed in the texture with the export still answering - either
-        # reads every texel of a one-texel plan as the game holds it.
-        exact = (
-            job.texel_grid is not None
-            and (job.texel_grid.swept or (job.texel_grid.anchored and job.export_usable))
-            and is_native(plan, job.texel_grid.columns, job.texel_grid.rows)
+        # Texel-exact: a map swept pixel by pixel, a grid Rust's export
+        # placed in the texture, or an unanchored grid that already spans
+        # the catalogued whole texture.  The last case is important on a
+        # resumed job: probing/clearing would destroy the painting, but a
+        # same-size export maps one-to-one without needing an anchor.
+        grid = job.texel_grid
+        whole_texture_grid = (
+            grid is not None
+            and target.texture_size == (grid.columns, grid.rows)
         )
-        recolor = exact or (
+        export_exact = (
+            grid is not None
+            and target.download_button is not None
+            and job.export_usable
+            and (grid.anchored or whole_texture_grid)
+        )
+        exact = (
+            grid is not None
+            and (grid.swept or export_exact)
+            and is_native(plan, grid.columns, grid.rows)
+        )
+        # Exact alpha makes holes exact; it does not make colour repair safe.
+        # Fine signs still render many small palette groups far from their
+        # requested RGB and a wider-than-cell dab smears neighbours.  The
+        # failed XXL run this guards classified 142,439 good painted texels
+        # as wrong while its alpha identified 17,558 real holes.
+        recolor = (
             cell_pixels >= RECOLOR_MIN_CELL_PIXELS
             and overshoot <= self._DETAIL_OVERSHOOT_LIMIT
         )
