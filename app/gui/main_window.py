@@ -586,15 +586,23 @@ def _compose_checker_backdrop(
 
 
 def _build_simulation_image(
-    processed: ProcessedImage, correction: ColorCorrectionModel | None = None
+    processed: ProcessedImage, correction: ColorCorrectionModel | None = None,
+    opacity: float = 100.0,
 ) -> Image.Image:
     """Build the checker-backed preview of the plan's logical target."""
 
-    return _compose_checker_backdrop(
+    solid = _compose_checker_backdrop(
         np.asarray(processed.image.convert("RGB"), dtype=np.uint8),
         np.asarray(processed.paint_mask, dtype=np.bool_),
         correction,
     )
+    if opacity == 100:
+        return solid
+    bare = _compose_checker_backdrop(
+        np.zeros((processed.height, processed.width, 3), dtype=np.uint8),
+        np.zeros((processed.height, processed.width), dtype=np.bool_),
+    )
+    return Image.blend(bare, solid, opacity / 100.0)
 
 
 def _build_plan_prefix_image(
@@ -716,6 +724,7 @@ class _ImageWorker(QRunnable):
         color_correction: ColorCorrectionModel | None = None,
         paint_mode: str = PaintMode.EXACT.value,
         capabilities: BrushCapabilities | None = None,
+        brush_opacity: float = 100.0,
     ) -> None:
         super().__init__()
         self.serial = serial
@@ -726,6 +735,7 @@ class _ImageWorker(QRunnable):
         self.color_correction = color_correction
         self.paint_mode = paint_mode
         self.capabilities = capabilities
+        self.brush_opacity = brush_opacity
         self.signals = _WorkerSignals()
 
     @Slot()
@@ -741,7 +751,7 @@ class _ImageWorker(QRunnable):
             # while the worker continues building the plan; Exact mode uses it
             # unchanged as its final Rust preview.
             draft_simulation = _build_simulation_image(
-                processed, self.color_correction
+                processed, self.color_correction, self.brush_opacity
             )
             self.signals.preview_ready.emit(
                 _ProcessPreview(self.serial, draft_simulation)
@@ -751,7 +761,9 @@ class _ImageWorker(QRunnable):
             optimization = None
             self.signals.stage.emit(self.serial, "Building paint strokes…")
             if mode is PaintMode.EXACT:
-                plan = generate_paint_plan(processed, overpaint_gap=self.overpaint_gap)
+                plan = generate_paint_plan(
+                    processed, overpaint_gap=0 if self.brush_opacity < 100 else self.overpaint_gap
+                )
                 unmerged_stroke_count = (
                     plan.stroke_count
                     if self.overpaint_gap == 0
@@ -762,6 +774,10 @@ class _ImageWorker(QRunnable):
                 optimizer_options = mode_options(
                     mode, preserve_dither=self.options.dither
                 )
+                if self.brush_opacity < 100:
+                    optimizer_options = replace(
+                        optimizer_options, overpaint_gap=0, brush_diameters=()
+                    )
                 optimized = optimize_paint_plan(
                     processed,
                     mode,
@@ -786,7 +802,7 @@ class _ImageWorker(QRunnable):
             simulation = (
                 draft_simulation
                 if simulation_processed is draft_processed
-                else _build_simulation_image(simulation_processed, self.color_correction)
+                else _build_simulation_image(simulation_processed, self.color_correction, self.brush_opacity)
             )
             self.signals.completed.emit(
                 _ProcessResult(
@@ -1596,8 +1612,8 @@ class MainWindow(QMainWindow):
         self.transparency_combo.addItem("Use background color", TransparencyMode.USE_BACKGROUND.value)
         self.alpha_fill_check = QCheckBox("Blend soft edges into the background")
         self.alpha_fill_check.setToolTip(
-            "Painting has no transparency, so a half-transparent pixel has\n"
-            "to become one solid color or none at all.  On, it is mixed\n"
+            "Source alpha is converted to painted or unpainted cells;\n"
+            "Brush opacity controls the whole coat. On, a soft edge is mixed\n"
             "into the background color, which suits artwork the sign really\n"
             "will carry that background behind.  Off, only the mostly\n"
             "opaque pixels are painted, in their own colors, so a cut-out\n"
@@ -2380,6 +2396,13 @@ class MainWindow(QMainWindow):
         )
         self.quality_combo.setCurrentText("Balanced")
         self.paint_mode_combo = NoWheelComboBox()
+        self.brush_opacity_spin = self._double_spin(1.0, 100.0, 100.0, 1.0, " %")
+        self.brush_opacity_spin.setToolTip(
+            "Opacity applied in Rust, including repairs and resumed paintings.\n"
+            "Below 100%, repairs fill untouched texels without building up\n"
+            "translucent paint. Calibrate the Opacity value box in Setup.\n"
+            "The preview shows one coat; overlapping brush marks can look denser."
+        )
         self.paint_mode_combo.addItem("Exact — raw pixels", PaintMode.EXACT.value)
         self.paint_mode_combo.addItem("Quality — subtle cleanup", PaintMode.QUALITY.value)
         self.paint_mode_combo.addItem("Balanced — recommended", PaintMode.BALANCED.value)
@@ -2487,6 +2510,8 @@ class MainWindow(QMainWindow):
                 column,
                 alignment=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             )
+        quick_grid.addWidget(QLabel("Brush opacity"), 4, 2)
+        quick_grid.addWidget(self.brush_opacity_spin, 5, 2)
 
         # Why the quality presets stop making a difference.  Three of them
         # ask for more cells than a small sign has texels, and the plan is
@@ -2910,6 +2935,7 @@ class MainWindow(QMainWindow):
         self.canvas_status = CalibrationStatus("Canvas")
         self.hex_color_box_status = CalibrationStatus("Hex color box")
         self.brush_size_box_status = CalibrationStatus("Size value box")
+        self.opacity_box_status = CalibrationStatus("Opacity value box", optional=True)
         self.circle_brush_button_status = CalibrationStatus("Circle brush", optional=True)
         self.square_brush_button_status = CalibrationStatus("Square brush", optional=True)
         self.clear_button_status = CalibrationStatus("Clear button")
@@ -2918,12 +2944,18 @@ class MainWindow(QMainWindow):
         self.calibrate_canvas_button = QPushButton("Set area")
         self.calibrate_hex_color_box_button = QPushButton("Set area")
         self.calibrate_brush_button = QPushButton("Set area")
+        self.calibrate_opacity_button = QPushButton("Set area")
         self.calibrate_circle_brush_button = QPushButton("Set area")
         self.calibrate_square_brush_button = QPushButton("Set area")
         self.calibrate_clear_button = QPushButton("Set area")
         self.calibrate_save_button = QPushButton("Set area")
         self.calibrate_download_button = QPushButton("Set area")
         entries = (
+            (
+                "opacity_box", self.opacity_box_status, self.calibrate_opacity_button,
+                "Calibrate the numeric Opacity field beside Rust's opacity slider. "
+                "Required when painting below 100% opacity.",
+            ),
             (
                 "canvas",
                 self.canvas_status,
@@ -3037,7 +3069,7 @@ class MainWindow(QMainWindow):
         optional_layout = QVBoxLayout(self.optional_setup_panel)
         optional_layout.setContentsMargins(10, 9, 10, 9)
         optional_layout.setSpacing(8)
-        optional_note = QLabel("These controls select the matching brush automatically.")
+        optional_note = QLabel("These controls set the brush shape and opacity automatically.")
         optional_note.setObjectName("muted")
         optional_note.setWordWrap(True)
         optional_layout.addWidget(optional_note)
@@ -3046,6 +3078,7 @@ class MainWindow(QMainWindow):
         optional_grid.setHorizontalSpacing(8)
         optional_grid.setColumnStretch(0, 1)
         optional_labels = {
+            "opacity_box": "Opacity value box",
             "circle_brush_button": "Circle brush",
             "square_brush_button": "Square brush",
         }
@@ -3299,7 +3332,7 @@ class MainWindow(QMainWindow):
                 self.resume_notice.setText("Load an image to see its plan")
                 self.resume_panel.setEnabled(False)
                 return
-            fingerprint = plan_fingerprint(plan)
+            fingerprint = plan_fingerprint(plan, brush_opacity=self.brush_opacity_spin.value())
             self._plan_fingerprint = fingerprint
             record = store.load(fingerprint) if store is not None else None
             slider.setRange(0, plan.stroke_count)
@@ -4141,6 +4174,8 @@ class MainWindow(QMainWindow):
         self.sharpen_combo.currentIndexChanged.connect(self._schedule_processing)
         self.merge_combo.currentIndexChanged.connect(self._on_merge_mode_changed)
         self.paint_mode_combo.currentIndexChanged.connect(self._on_paint_mode_changed)
+        self.brush_opacity_spin.valueChanged.connect(self._schedule_processing)
+        self.brush_opacity_spin.valueChanged.connect(self._update_start_availability)
         for control in (
             self.quality_combo,
             self.paint_mode_combo,
@@ -5937,6 +5972,7 @@ class MainWindow(QMainWindow):
         """
 
         return (
+            self.brush_opacity_spin.value(),
             _hashable(self._processing_options()),
             self._current_overpaint_gap(),
             self._text_overlay_options(),
@@ -6096,12 +6132,12 @@ class MainWindow(QMainWindow):
             return None
         correction = self._color_correction_model()
         if not transparent:
-            return _build_simulation_image(processed, correction)
+            return _build_simulation_image(processed, correction, self.brush_opacity_spin.value())
         mask = np.asarray(processed.paint_mask, dtype=np.bool_)
         rgb = np.asarray(processed.image.convert("RGB"), dtype=np.uint8)
         if correction is not None:
             rgb = _predicted_sign_colors(rgb, mask, correction)
-        alpha = np.where(mask, 255, 0).astype(np.uint8)
+        alpha = np.where(mask, round(255 * self.brush_opacity_spin.value() / 100), 0).astype(np.uint8)
         return Image.fromarray(np.dstack((rgb, alpha)), mode="RGBA")
 
     def _last_preview_directory(self) -> Path:
@@ -6243,6 +6279,7 @@ class MainWindow(QMainWindow):
             self._color_correction_model(),
             self._current_paint_mode(),
             self._brush_capabilities(),
+            self.brush_opacity_spin.value(),
         )
         worker.signals.preview_ready.connect(self._on_processing_preview_ready)
         worker.signals.stage.connect(self._on_processing_stage)
@@ -6715,6 +6752,9 @@ class MainWindow(QMainWindow):
                 "brush_size_box", "numeric Size field beside the size slider"
             )
         )
+        self.calibrate_opacity_button.clicked.connect(
+            lambda: self._begin_calibration("opacity_box", "numeric Opacity field beside the opacity slider")
+        )
         self.calibrate_circle_brush_button.clicked.connect(
             lambda: self._begin_calibration("circle_brush_button", "solid circle brush button")
         )
@@ -6787,6 +6827,7 @@ class MainWindow(QMainWindow):
         self.delete_session_shortcut.activated.connect(self._delete_selected_sessions)
 
         settings_controls = (
+            self.brush_opacity_spin,
             self.scale_mode_combo,
             self.crop_alignment_combo,
             self.background_combo,
@@ -7104,6 +7145,7 @@ class MainWindow(QMainWindow):
                 float(painting.get("stroke_interpolation_step_pixels", 4.0))
             )
             self.apply_brush_check.setChecked(bool(painting.get("apply_brush_size", True)))
+            self.brush_opacity_spin.setValue(float(painting.get("brush_opacity", 100.0)))
             self.reuse_calibration_check.setChecked(
                 bool(painting.get("reuse_calibration", True))
             )
@@ -7268,6 +7310,7 @@ class MainWindow(QMainWindow):
             "delay_between_colors_seconds": self.color_delay_spin.value() / 1000.0,
             "stroke_interpolation_step_pixels": self.interpolation_spin.value(),
             "apply_brush_size": self.apply_brush_check.isChecked(),
+            "brush_opacity": self.brush_opacity_spin.value(),
             "reuse_calibration": self.reuse_calibration_check.isChecked(),
             "use_line_tool": self.line_tool_check.isChecked(),
             "measure_press_hold": self.press_hold_check.isChecked(),
@@ -7448,6 +7491,7 @@ class MainWindow(QMainWindow):
         # The Size field is part of every complete setup. Automatic sizing
         # uses it to measure and apply the correct brush for the chosen sign.
         self.brush_size_box_status.set_calibrated(bool(status.get("brush_size_box")))
+        self.opacity_box_status.set_calibrated(bool(status.get("opacity_box")), False)
         self.clear_button_status.set_calibrated(bool(status.get("clear_button")))
         self.circle_brush_button_status.set_calibrated(
             bool(status.get("circle_brush_button")), False
@@ -7606,6 +7650,7 @@ class MainWindow(QMainWindow):
                     "canvas",
                     "hex_color_box",
                     "brush_size_box",
+                    "opacity_box",
                     "clear_button",
                     "save_button",
                     "download_button",
@@ -7875,6 +7920,7 @@ class MainWindow(QMainWindow):
                 "canvas",
                 "hex_color_box",
                 "brush_size_box",
+                "opacity_box",
                 "clear_button",
                 "save_button",
                 "download_button",
@@ -7948,6 +7994,7 @@ class MainWindow(QMainWindow):
                 "canvas",
                 "hex_color_box",
                 "brush_size_box",
+                "opacity_box",
                 "clear_button",
                 "save_button",
                 "download_button",
@@ -8099,6 +8146,7 @@ class MainWindow(QMainWindow):
             "canvas",
             "hex_color_box",
             "brush_size_box",
+            "opacity_box",
             "clear_button",
             "save_button",
             "download_button",
@@ -8143,6 +8191,7 @@ class MainWindow(QMainWindow):
         "Canvas": "canvas",
         "Hex color box": "hex_color_box",
         "Size value box": "brush_size_box",
+        "Opacity value box": "opacity_box",
         "Circle brush": "circle_brush_button",
         "Square brush": "square_brush_button",
         "Clear button": "clear_button",
@@ -8216,6 +8265,7 @@ class MainWindow(QMainWindow):
                     ("Canvas", getattr(profile, "canvas", None)),
                     ("Hex color box", getattr(profile, "hex_color_box", None)),
                     ("Size value box", getattr(profile, "brush_size_box", None)),
+                    ("Opacity value box", getattr(profile, "opacity_box", None)),
                     ("Circle brush", getattr(profile, "circle_brush_button", None)),
                     ("Square brush", getattr(profile, "square_brush_button", None)),
                     ("Clear button", getattr(profile, "clear_button", None)),
@@ -9082,6 +9132,12 @@ class MainWindow(QMainWindow):
         return ["Save button"] if self._profile_rect("save_button") is None else []
 
     def _start_blocked_reason(self, profile_ready: bool, paused: bool) -> str:
+        if (
+            not self.dry_run_check.isChecked()
+            and self.brush_opacity_spin.value() < 100
+            and self._profile_rect("opacity_box") is None
+        ):
+            return "Calibrate the Opacity value box before painting below 100% opacity."
         if self._painter_is_active() and not paused:
             return "A paint job is already running."
         if self._countdown and self._countdown.isVisible():
@@ -9171,6 +9227,7 @@ class MainWindow(QMainWindow):
 
     def _set_job_controls_locked(self, locked: bool, *, retunable: bool = False) -> None:
         controls = (
+            self.brush_opacity_spin,
             self.browse_button,
             self.scale_mode_combo,
             self.crop_alignment_combo,
@@ -9219,6 +9276,7 @@ class MainWindow(QMainWindow):
             self.calibrate_canvas_button,
             self.calibrate_hex_color_box_button,
             self.calibrate_brush_button,
+            self.calibrate_opacity_button,
             self.calibrate_clear_button,
             self.calibrate_save_button,
             self.calibrate_download_button,
@@ -9531,6 +9589,7 @@ class MainWindow(QMainWindow):
         names = [
             "canvas",
             "hex_color_box",
+            "opacity_box",
             "clear_button",
             "save_button",
             "download_button",
@@ -9552,6 +9611,8 @@ class MainWindow(QMainWindow):
                 "Rust's clear button must be calibrated before painting."
             ),
         }
+        if self.brush_opacity_spin.value() < 100:
+            required["opacity_box"] = "Calibrate Rust's numeric Opacity field before painting below 100% opacity."
         for name in names:
             rectangle = getattr(profile, name, None)
             if rectangle is None:
@@ -10237,7 +10298,7 @@ class MainWindow(QMainWindow):
                     import numpy as np
                     from PIL import Image
 
-                    alpha = np.where(export.painted, 255, 0).astype(np.uint8)
+                    alpha = export.alpha_values.astype(np.uint8)
                     rgba = np.dstack((export.rgb.astype(np.uint8), alpha))
                     Image.fromarray(rgba, mode="RGBA").save(
                         Path(report.directory) / "sign_export.png"

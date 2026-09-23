@@ -22,6 +22,7 @@ _LABELS = {
     "canvas": "Canvas",
     "hex_color_box": "Hex color box",
     "brush_size_box": "Size value",
+    "opacity_box": "Opacity value",
     "clear_button": "Clear",
     "save_button": "Save",
     "download_button": "Download",

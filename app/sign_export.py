@@ -60,6 +60,20 @@ class SignExport:
     rgb: np.ndarray  # (rows, columns, 3) float32
     painted: np.ndarray  # (rows, columns) bool - alpha at 255
     source: str
+    # Keep the game's alpha separately from the solid coverage mask used by
+    # geometry probes. Older synthetic exports can omit it.
+    alpha: np.ndarray | None = None
+
+    @property
+    def alpha_values(self) -> np.ndarray:
+        return (
+            self.alpha if self.alpha is not None
+            else np.where(self.painted, 255, 0).astype(np.uint8)
+        )
+
+    def coverage(self, opacity: float = 100.0) -> np.ndarray:
+        """Translucent artwork needs presence, not repeated coats of paint."""
+        return self.alpha_values > 0 if opacity < 100.0 else self.painted
 
     @property
     def columns(self) -> int:
@@ -84,13 +98,17 @@ class SignExport:
             rgb=self.rgb[top : top + rows, left : left + columns],
             painted=self.painted[top : top + rows, left : left + columns],
             source=f"{self.source}[{left}:{left + columns},{top}:{top + rows}]",
+            alpha=self.alpha_values[top : top + rows, left : left + columns],
         )
 
 
 def load_export(path: str | Path) -> SignExport:
     image = Image.open(path).convert("RGBA")
     data = np.asarray(image, dtype=np.float32)
-    return SignExport(rgb=data[:, :, :3].copy(), painted=data[:, :, 3] >= 250, source=str(path))
+    return SignExport(
+        rgb=data[:, :, :3].copy(), painted=data[:, :, 3] >= 250,
+        source=str(path), alpha=data[:, :, 3].astype(np.uint8),
+    )
 
 
 class ExportWatcher:
@@ -159,7 +177,7 @@ class ExportWatcher:
                 Path(keep_copy_in).mkdir(parents=True, exist_ok=True)
                 target = Path(keep_copy_in) / (keep_name or os.path.basename(path))
                 os.replace(path, target)
-                export = SignExport(export.rgb, export.painted, str(target))
+                export = SignExport(export.rgb, export.painted, str(target), export.alpha)
                 return export
             except Exception:
                 LOGGER.exception("The export could not be moved into %s", keep_copy_in)

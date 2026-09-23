@@ -74,6 +74,7 @@ def test_profile_serialization_round_trip_preserves_complete_calibration() -> No
         "canvas": True,
         "hex_color_box": True,
         "brush_size_box": True,
+        "opacity_box": False,
         "circle_brush_button": True,
         "square_brush_button": True,
         "clear_button": True,

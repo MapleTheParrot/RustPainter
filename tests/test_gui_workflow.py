@@ -63,6 +63,62 @@ def window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qtbot):
     widget.close()
 
 
+def test_brush_opacity_preview_settings_and_calibration(window, monkeypatch):
+    before = window._plan_cache_key()
+    window.brush_opacity_spin.setValue(40)
+    window._processed = ProcessedImage(
+        Image.new("RGB", (2, 1), (200, 30, 30)), np.array([[True, False]]), 1
+    )
+    assert window._plan_cache_key() != before
+    assert window._settings_document()["painting"]["brush_opacity"] == 40
+    exported = window._preview_export_image(True)
+    assert np.asarray(exported)[:, :, 3].tolist() == [[102, 0]]
+    preview = window._preview_export_image(False)
+    assert preview.getpixel((0, 0)) != (200, 30, 30)
+    seen = []
+    monkeypatch.setattr(window, "_begin_calibration", lambda *args: seen.append(args))
+    window.calibrate_opacity_button.click()
+    assert seen[0][0] == "opacity_box"
+    assert "Opacity value box" in window._start_blocked_reason(False, False)
+    window._set_job_controls_locked(True, retunable=True)
+    assert not window.brush_opacity_spin.isEnabled()
+    window._set_job_controls_locked(False)
+    settings = window._settings_document()
+    window.brush_opacity_spin.setValue(100)
+    window._apply_settings(settings)
+    assert window.brush_opacity_spin.value() == 40
+
+
+@pytest.mark.parametrize("mode", ["exact", "quality", "balanced", "fast"])
+def test_opacity_planning_visits_each_texel_once(mode, qtbot):
+    from app.models import ImageProcessOptions
+    from app.paint_optimizer import BrushCapabilities
+    from app.verification import stroke_coverage
+
+    source = Image.new("RGB", (24, 12), (200, 0, 0))
+    for x in range(8, 16):
+        for y in range(4, 8):
+            source.putpixel((x, y), (0, 0, 200))
+    worker = main_window_module._ImageWorker(
+        1, source, ImageProcessOptions(24, 12, color_count=2),
+        overpaint_gap=None, paint_mode=mode,
+        capabilities=BrushCapabilities(sizing=True, cell_pixels=10, max_brush_pixels=100),
+        brush_opacity=40,
+    )
+    completed, failed = [], []
+    worker.signals.completed.connect(completed.append)
+    worker.signals.failed.connect(lambda *args: failed.append(args))
+    worker.run()
+    assert not failed
+    assert len(completed) == 1
+    visits = np.zeros((12, 24), dtype=int)
+    for group in completed[0].plan.color_groups:
+        assert group.brush_diameter == 1
+        for stroke in group.strokes:
+            visits[stroke_coverage(stroke, 0, visits.shape)] += 1
+    assert np.all(visits == 1)
+
+
 def test_image_to_preview_and_plan(window: MainWindow, tmp_path: Path, qtbot) -> None:
     source_path = tmp_path / "source.png"
     source = Image.new("RGBA", (40, 20), (210, 30, 40, 255))

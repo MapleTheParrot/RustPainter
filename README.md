@@ -47,6 +47,8 @@ you will need Windows 10 or 11 and Rust running in borderless or windowed mode.
 3. Check the preview and start with a small, low-color image so you can make sure your calibration is right.
 4. Focus Rust during the countdown, then start painting.
 
+For translucent paintings, set **Brush opacity** beside the preview and calibrate **Opacity value box** under Setup's optional controls. The Download and Clear buttons must also be calibrated. Fresh paintings test one dab at that opacity and clear it before starting; resumed paintings keep their existing paint. Repairs remain enabled and fill only untouched texels, leaving translucent paint alone. Plans avoid painting underneath later colors, and exported previews retain the selected opacity. The preview represents one coat; overlapping marks in Rust can still build opacity. If the texture export cannot be read, translucent verification stops instead of guessing from screen colors.
+
 `Ctrl+Alt+S` starts, pauses, or resumes a paint job. `Ctrl+Alt+B` stops it immediately and releases the mouse button. `Ctrl+Alt+O` toggles the calibrated boxes on screen. You can record any other available keyboard shortcut in Safety settings by pressing the shortcut and then Enter.
 
 keep a hand near your stop shortcut on your first few runs and dont leave it painting unattended.

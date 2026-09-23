@@ -48,7 +48,7 @@ from .cursor_map import (
     sweep_positions,
     unread_positions,
 )
-from .native_plan import is_native, nativize_plan, omit_unreachable_texels, stroke_index_map
+from .native_plan import is_native, nativize_plan, nativize_with_origins, omit_unreachable_texels, stroke_index_map
 from .input_controller import InputController, MouseButton
 from .models import PaintPlan, RGBColor, ScreenRect, Stroke
 from .paint_timing import (
@@ -235,6 +235,7 @@ class PaintingTarget:
     canvas: RectangleLike
     hex_color_box: RectangleLike
     brush_size_box: RectangleLike | None = None
+    opacity_box: RectangleLike | None = None
     circle_brush_button: RectangleLike | None = None
     square_brush_button: RectangleLike | None = None
     clear_button: RectangleLike | None = None
@@ -339,6 +340,7 @@ class PaintingTarget:
             canvas=canvas,
             hex_color_box=hex_color_box,
             brush_size_box=getattr(profile, "brush_size_box", None),
+            opacity_box=getattr(profile, "opacity_box", None),
             circle_brush_button=getattr(profile, "circle_brush_button", None),
             square_brush_button=getattr(profile, "square_brush_button", None),
             clear_button=getattr(profile, "clear_button", None),
@@ -370,6 +372,8 @@ class PainterSettings:
     stroke_interpolation_step_pixels: float = 4.0
     logical_pixel_spacing: float = 1.0
     apply_brush_size: bool = False
+    # Fixed for the job, including resumed sessions and repairs.
+    brush_opacity: float = 100.0
     # Prefer a passive sign-edge validation and the profile's saved model/grid.
     # A missing or mismatched measurement automatically runs the full probes.
     reuse_calibration: bool = True
@@ -485,6 +489,12 @@ class PainterSettings:
         )
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.brush_opacity, bool)
+            or not isinstance(self.brush_opacity, (int, float))
+            or not 1 <= self.brush_opacity <= 100
+        ):
+            raise ValueError("brush_opacity must be a number between 1 and 100")
         positive = {
             "stroke_speed_pixels_per_second": self.stroke_speed_pixels_per_second,
             "stroke_interpolation_step_pixels": self.stroke_interpolation_step_pixels,
@@ -571,6 +581,7 @@ class PainterSettings:
             ),
             logical_pixel_spacing=float(pick(painting, "logical_pixel_spacing", 1.0)),
             apply_brush_size=bool(pick(painting, "apply_brush_size", False)),
+            brush_opacity=pick(painting, "brush_opacity", 100.0),
             reuse_calibration=bool(pick(painting, "reuse_calibration", True)),
             measure_texel_grid=bool(pick(painting, "measure_texel_grid", True)),
             use_line_tool=bool(pick(painting, "use_line_tool", True)),
@@ -1654,6 +1665,17 @@ class Painter:
     ) -> None:
         if plan.width <= 0 or plan.height <= 0:
             raise ValueError("Paint plan dimensions must be positive")
+        if target.opacity_box is not None and (
+            target.opacity_box.width <= 0 or target.opacity_box.height <= 0
+        ):
+            raise ValueError("Opacity box calibration must have positive dimensions")
+        if settings.brush_opacity < 100 and getattr(self.input, "emits_real_input", True):
+            if target.opacity_box is None:
+                raise ValueError("Calibrate Rust's Opacity value box before painting below 100% opacity")
+            if target.download_button is None:
+                raise ValueError("Translucent painting needs the Download button calibrated to check untouched texels")
+            if target.clear_button is None:
+                raise ValueError("Translucent painting needs the Clear button calibrated for the startup opacity probe")
         for label, rect in (("canvas", target.canvas), ("hex color box", target.hex_color_box)):
             if rect.width <= 0 or rect.height <= 0:
                 raise ValueError(f"{label} calibration must have positive dimensions")
@@ -1807,6 +1829,12 @@ class Painter:
             while True:
                 try:
                     self._select_brush(job)
+                    # Geometry/timing probes rely on solid coverage. Artwork
+                    # applies its own opacity after calibration, per epoch.
+                    self._apply_opacity(
+                        job, self._pause_generation_value(),
+                        opacity=100.0 if job.start_stroke == 0 else job.settings.brush_opacity,
+                    )
                     break
                 except _RetryAction:
                     LOGGER.info("Brush selection was interrupted; selecting it again")
@@ -1819,11 +1847,14 @@ class Painter:
                 with self._condition:
                     self._measured_texel_grid = grid
             else:
-                if job.start_stroke > 0:
+                resuming = job.start_stroke > 0
+                if resuming:
                     self._prepare_resumed_sign(job)
                 else:
                     self._calibrate_brush_for_plan(job)
                 self._adopt_native_plan(job)
+                if not resuming:
+                    self._probe_opacity(job)
                 self._update_progress_state(
                     PainterState.RUNNING, "Painting", phase="paint"
                 )
@@ -2325,6 +2356,67 @@ class Painter:
             self._press_field_key(self._VK_PERIOD if char == "." else char, epoch)
         self._press_field_key("ENTER", epoch)
         self._interruptible_sleep(settle, epoch=epoch, check_focus=True)
+
+    def _apply_opacity(self, job: _Job, epoch: int, *, opacity: float | None = None) -> None:
+        box = job.target.opacity_box
+        if box is not None:
+            # Both Rust numeric fields use the same replacement/Enter protocol.
+            self._write_brush_size(
+                box, job.settings.brush_opacity if opacity is None else opacity,
+                job.settings, epoch,
+            )
+
+    def _probe_opacity(self, job: _Job) -> None:
+        """Read one application at the chosen opacity before fresh artwork.
+
+        This is never called on a resumed painting. The probe is cleared
+        before execution, and its measured alpha is diagnostic, not a target
+        to build up to by repeated repairs.
+        """
+        if (
+            job.start_stroke > 0
+            or job.settings.brush_opacity == 100
+            or not self.input.emits_real_input
+        ):
+            return
+        import numpy as np
+
+        for attempt in range(self._CALIBRATION_ATTEMPTS):
+            try:
+                epoch = self._pause_generation_value()
+                self._update_progress_state(
+                    PainterState.RUNNING, "Checking brush opacity", phase="calibrate"
+                )
+                self._clear_canvas(job, quiet=True)
+                baseline = self._export_sign(job, epoch, why="opacity probe baseline")
+                if baseline is None or baseline.alpha_values.any():
+                    raise RuntimeError("Could not confirm a clear texture for the opacity probe")
+                self._apply_opacity(job, epoch)
+                self._apply_brush_size(job, 1, epoch)
+                self._select_color(self._SWEEP_COLOR, job.target, job.settings, epoch, apply_correction=False)
+                grid = job.texel_grid
+                point = (
+                    grid.aim_pixel(grid.columns // 2, grid.rows // 2)
+                    if grid is not None else normalized_point(job.target.canvas, 0.5, 0.5)
+                )
+                point = (int(round(point[0])), int(round(point[1])))
+                self._screen_stroke(point, point, job.settings, epoch)
+                export = self._export_sign(job, epoch, why="opacity probe")
+                if export is None or not export.alpha_values.any():
+                    raise RuntimeError("The opacity probe did not appear in the texture export")
+                alpha = export.alpha_values[export.alpha_values > 0]
+                LOGGER.info(
+                    "Opacity %.2f%%: one dab reached %d texels, alpha median %.1f, maximum %d",
+                    job.settings.brush_opacity, alpha.size, float(np.median(alpha)), int(alpha.max()),
+                )
+                self._clear_canvas(job, quiet=True)
+                cleared = self._export_sign(job, epoch, why="opacity probe cleared")
+                if cleared is None or cleared.alpha_values.any():
+                    raise RuntimeError("The opacity probe has not cleared from the texture; artwork was not started")
+                return
+            except _RetryAction:
+                if attempt + 1 == self._CALIBRATION_ATTEMPTS:
+                    raise RuntimeError("Opacity calibration was interrupted repeatedly; artwork was not started")
 
     # A first, throwaway stroke used only to learn the scale of the sign, so
     # the real probes can be placed around the brush the plan will ask for.
@@ -3522,7 +3614,21 @@ class Painter:
         """
 
         grid = job.texel_grid
+        single_coat = job.settings.brush_opacity < 100
         if grid is None or not grid.agrees_with(job.target.canvas):
+            if single_coat and job.stroke_origins is None:
+                before = job.plan
+                native, origins = nativize_with_origins(
+                    before, before.width, before.height, single_coat=True
+                )
+                job.plan = native
+                job.stroke_origins = origins
+                job.original_total = before.stroke_count
+                if job.start_stroke > 0:
+                    job.start_stroke = next(
+                        (i for i, origin in enumerate(origins) if origin >= job.start_stroke),
+                        len(origins),
+                    )
             return
         self._find_unreachable_edges(job, grid)
         plan = job.plan
@@ -3530,11 +3636,19 @@ class Painter:
         # Even a one-row mismatch otherwise disables every export audit.
         columns, rows = grid.columns, grid.rows
         blocked = bool(job.unreachable_columns or job.unreachable_rows)
-        if is_native(plan, columns, rows) and (not blocked or job.stroke_origins is not None):
+        if (
+            is_native(plan, columns, rows)
+            and (not blocked or job.stroke_origins is not None)
+            and (not single_coat or job.stroke_origins is not None)
+        ):
             return
         before = plan
-        native = nativize_plan(before, columns, rows)
-        origins = stroke_index_map(before, native)
+        if single_coat:
+            native, mapped = nativize_with_origins(before, columns, rows, single_coat=True)
+            origins = list(mapped)
+        else:
+            native = nativize_plan(before, columns, rows)
+            origins = stroke_index_map(before, native)
         if blocked:
             native, retained = omit_unreachable_texels(
                 native, set(job.unreachable_columns), set(job.unreachable_rows)
@@ -4072,7 +4186,7 @@ class Painter:
             directory.mkdir(parents=True, exist_ok=True)
             rgba = np.zeros((export.rows, export.columns, 4), dtype=np.uint8)
             rgba[:, :, :3] = np.clip(export.rgb, 0, 255).astype(np.uint8)
-            rgba[:, :, 3] = np.where(export.painted, 255, 0).astype(np.uint8)
+            rgba[:, :, 3] = export.alpha_values.astype(np.uint8)
             Image.fromarray(rgba, "RGBA").save(directory / f"anchor_export_{trial}.png")
             grid = job.texel_grid
             if grid is not None:
@@ -6053,6 +6167,7 @@ class Painter:
                         self._anti_afk_break_if_due(job)
                         current_epoch = self._pause_generation_value()
                         if applied_epoch != current_epoch:
+                            self._apply_opacity(job, current_epoch)
                             applied_diameter = None
                             applied_epoch = current_epoch
                         if sizing_enabled and diameter != applied_diameter:
@@ -6237,6 +6352,9 @@ class Painter:
 
         if not settings.confirm_strokes:
             skip("turned off")
+            return None
+        if settings.brush_opacity < 100:
+            skip("translucent paint is checked by texture alpha")
             return None
         if not getattr(self.input, "emits_real_input", True):
             skip("no real input")
@@ -6921,7 +7039,12 @@ class Painter:
             if export is None:
                 return False
             judgeable = (final_group >= 0) & (final_group < groups_done)
-            miss = judgeable & ~np.asarray(export.painted, dtype=np.bool_)
+            painted = (
+                export.coverage(job.settings.brush_opacity)
+                if job is not None and job.settings.brush_opacity < 100
+                else export.painted
+            )
+            miss = judgeable & ~np.asarray(painted, dtype=np.bool_)
             count = int(miss.sum())
             if count == 0:
                 LOGGER.info(
@@ -6937,7 +7060,7 @@ class Painter:
             if job is not None:
                 if job.refilled is not None:
                     again = int((miss & job.refilled).sum())
-                    if again:
+                    if again and job.settings.brush_opacity == 100:
                         # A refill that came back bare was aimed where the
                         # last one was; where the export shows it landed
                         # says which way to aim it next (live: 1,558 cells
@@ -7068,10 +7191,13 @@ class Painter:
         # failed XXL run this guards classified 142,439 good painted texels
         # as wrong while its alpha identified 17,558 real holes.
         recolor = (
-            cell_pixels >= RECOLOR_MIN_CELL_PIXELS
+            settings.brush_opacity == 100
+            and cell_pixels >= RECOLOR_MIN_CELL_PIXELS
             and overshoot <= self._DETAIL_OVERSHOOT_LIMIT
         )
-        if not recolor:
+        if settings.brush_opacity < 100:
+            LOGGER.info("Verification will preserve translucent paint and fill only alpha-zero texels")
+        elif not recolor:
             LOGGER.info(
                 "Verification will fill holes only: cells are %.2f px across and "
                 "the smallest brush covers %.1f cells, too fine to recolor "
@@ -7140,10 +7266,15 @@ class Painter:
                 # wrong-colour cells, it would smear the neighbours.
                 return (
                     classify_export(
-                        export.rgb, export.painted, indices, palette, recolor=recolor
+                        export.rgb, export.coverage(settings.brush_opacity), indices, palette, recolor=recolor
                     ),
                     export.rgb,
                     export,
+                )
+            if settings.brush_opacity < 100:
+                raise RuntimeError(
+                    "The texture export is unavailable; translucent paint cannot be "
+                    "checked safely from a screenshot. No opacity-building repairs were made."
                 )
             self._move(park, epoch)
             self._interruptible_sleep(0.35, epoch=epoch, check_focus=True)
@@ -7175,7 +7306,7 @@ class Painter:
                 verdict, sampled, export = read_sign(
                     f"verification audit {audit_number}"
                 )
-                if export is not None and previous_targets is not None:
+                if export is not None and previous_targets is not None and settings.brush_opacity == 100:
                     self._learn_cell_nudges(
                         export,
                         indices,
@@ -7207,7 +7338,7 @@ class Painter:
                         verdict.discarded,
                     )
                 if wrong == 0:
-                    if verdict.wrong_color:
+                    if not recolor:
                         message = "Verified: no holes left on the sign"
                     else:
                         message = "Verified: the sign matches the plan"
@@ -7267,7 +7398,7 @@ class Painter:
                         "The final screen capture is unreliable; the painting "
                         "could not be verified as complete."
                     )
-                if previous_repaint is not None and not exact and (
+                if settings.brush_opacity == 100 and previous_repaint is not None and not exact and (
                     not native or export is None or audit_number >= 3
                 ):
                     # A bigger brush covers a logical cell of several texels
@@ -7287,7 +7418,7 @@ class Painter:
                     )
                 previous_repaint = mismatch.copy()
                 previous_targets = mismatch.copy()
-                if not exact:
+                if not exact and settings.brush_opacity == 100:
                     # The batches, re-aims and Size ladder exist for stamps
                     # that cannot be trusted to land; a swept map with the
                     # one-texel brush lands them, so the pass paints whole.

@@ -105,7 +105,7 @@ def _texel_cells(cells: int, texels: int) -> np.ndarray:
 
 
 def nativize_with_origins(
-    plan: PaintPlan, columns: int, rows: int
+    plan: PaintPlan, columns: int, rows: int, *, single_coat: bool = False
 ) -> tuple[PaintPlan, tuple[int, ...]]:
     """The same painting as texel-row strokes, and each stroke's source.
 
@@ -116,9 +116,12 @@ def nativize_with_origins(
     plan order) of the original stroke that last painted its texels, in
     non-decreasing order, so a job's progress and a resumed job's place can
     keep referring to the plan the user was shown.
+
+    ``single_coat`` also rebuilds already-native plans, discarding every
+    earlier visit to a texel so translucent paint has no hidden underpaint.
     """
 
-    if is_native(plan, columns, rows):
+    if is_native(plan, columns, rows) and not single_coat:
         return plan, tuple(range(plan.stroke_count))
     if plan.width <= 0 or plan.height <= 0 or columns <= 0 or rows <= 0:
         raise ValueError("Plan and sign dimensions must be positive")

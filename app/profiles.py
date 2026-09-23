@@ -43,6 +43,7 @@ Rect = ScreenRect
 SHARED_CALIBRATION_FIELDS: tuple[str, ...] = (
     "hex_color_box",
     "brush_size_box",
+    "opacity_box",
     "circle_brush_button",
     "square_brush_button",
     "clear_button",
@@ -316,6 +317,7 @@ class CalibrationProfile:
     # substantially more exact and robust than clicking the gradient picker.
     hex_color_box: Rect | None = None
     brush_size_box: Rect | None = None
+    opacity_box: Rect | None = None
     # The two solid brush buttons in Rust's painting UI.  RustPainter clicks
     # these instead of relying on fragile console variables.
     circle_brush_button: Rect | None = None
@@ -391,6 +393,7 @@ class CalibrationProfile:
             "canvas": self.canvas is not None,
             "hex_color_box": self.hex_color_box is not None,
             "brush_size_box": self.brush_size_box is not None,
+            "opacity_box": self.opacity_box is not None,
             "circle_brush_button": self.circle_brush_button is not None,
             "square_brush_button": self.square_brush_button is not None,
             "clear_button": self.clear_button is not None,
@@ -424,6 +427,7 @@ class CalibrationProfile:
             "canvas": _rect_dict(self.canvas),
             "hexColorBox": _rect_dict(self.hex_color_box),
             "brushSizeBox": _rect_dict(self.brush_size_box),
+            "opacityBox": _rect_dict(self.opacity_box),
             "circleBrushButton": _rect_dict(self.circle_brush_button),
             "squareBrushButton": _rect_dict(self.square_brush_button),
             "clearButton": _rect_dict(self.clear_button),
@@ -460,6 +464,10 @@ class CalibrationProfile:
                 _first(value, "brushSizeBox", "brush_size_box"),
                 "brush size box",
                 optional=True,
+            ),
+            opacity_box=_rect_from(
+                _first(value, "opacityBox", "opacity_box"),
+                "opacity box", optional=True,
             ),
             circle_brush_button=_rect_from(
                 _first(value, "circleBrushButton", "circle_brush_button"),

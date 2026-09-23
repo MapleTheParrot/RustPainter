@@ -89,8 +89,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "background_color": "#FFFFFF",
         "transparent_pixels": "leave_unpainted",
         # Whether a partly transparent pixel is mixed into the background
-        # color.  Off by default: painting has no alpha, and blending a soft
-        # edge into the backdrop rings a cut-out subject with a halo of
+        # color. Off by default: blending a soft source edge into the
+        # backdrop rings a cut-out subject with a halo of
         # background the artwork never had.
         "alpha_fill": False,
         "remove_background": False,
@@ -135,6 +135,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     },
     "painting": {
         "apply_brush_size": True,
+        "brush_opacity": 100.0,
         # Reuse a saved brush/grid measurement when a passive edge check proves
         # the same sign is still aligned. Any doubt falls back to full probes.
         "reuse_calibration": True,
@@ -492,6 +493,13 @@ def _validate(settings: Mapping[str, Any]) -> None:
             raise SettingsError(f"painting.{key} cannot be negative")
     if not isinstance(painting.get("apply_brush_size"), bool):
         raise SettingsError("painting.apply_brush_size must be true or false")
+    opacity = painting.get("brush_opacity", 100.0)
+    if (
+        isinstance(opacity, bool)
+        or not isinstance(opacity, (int, float))
+        or not 1 <= opacity <= 100
+    ):
+        raise SettingsError("painting.brush_opacity must be a number from 1 to 100")
     if not isinstance(painting.get("reuse_calibration"), bool):
         raise SettingsError("painting.reuse_calibration must be true or false")
     if not isinstance(painting.get("measure_texel_grid"), bool):
