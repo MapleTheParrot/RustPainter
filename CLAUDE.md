@@ -7,5 +7,13 @@
 
 ## Test workflow
 
-* During implementation, run the smallest relevant test file or test selection first. Run the complete suite at most once after the targeted tests pass.
-* GUI tests must mock every modal dialog they can open. An unexpected modal must fail immediately instead of waiting for interactive input.
+* The user owns test execution. Agents must not run tests, simulations, benchmarks,
+  timing probes, live-paint tools, or the application unless the user explicitly asks
+  for a specific command to be run.
+* Do not treat implementation requests, bug fixes, cleanup work, or requests to
+  "verify" a change as permission to run tests. Review changes statically and report
+  what the user should run when useful.
+* If the user explicitly asks for a test run, run only the requested scope. Never
+  expand it to the full suite without separate permission.
+* GUI tests must mock every modal dialog they can open. An unexpected modal must
+  fail immediately instead of waiting for interactive input.
