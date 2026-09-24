@@ -773,6 +773,10 @@ class _Job:
     # probe found it never catching up with the painting (see
     # _probe_export_lag), after which nothing on the job clicks download.
     export_usable: bool = True
+    # The anchor/crop can fail when a measured full-sign grid extends a few
+    # texels beyond the texture. If the raw export already exactly matches the
+    # plan, it remains safe for opacity presence checks and final verification.
+    raw_full_texture_export: bool = False
     # The sign quad's left, top, right and bottom in absolute screen pixels,
     # when a capture found them: the paintable extent, inside the frame.
     sign_edges: tuple[float | None, float | None, float | None, float | None] | None = None
@@ -1244,7 +1248,9 @@ class Painter:
         the plan - a stale file, or a sign other than the one calibrated.
         """
 
-        export = self._export_texture(job, epoch, why=why)
+        export = self._export_texture(
+            job, epoch, why=why, raw=job.raw_full_texture_export
+        )
         if export is None:
             return None
         if (export.columns, export.rows) != (job.plan.width, job.plan.height):
@@ -1317,7 +1323,9 @@ class Painter:
         """
 
         button = job.target.download_button
-        if button is None or not job.export_usable:
+        if button is None or (
+            not job.export_usable and not (raw and job.raw_full_texture_export)
+        ):
             return None
         target = job.target
         park = self._park_point(target)
@@ -4079,12 +4087,26 @@ class Painter:
         except (_RetryAction, _AbortRequested):
             raise
         except Exception as exc:
-            job.export_usable = False
-            LOGGER.warning(
-                "The export anchor could not run (%s); exports are not used on "
-                "this job",
-                exc,
+            job.raw_full_texture_export = job.export_size == (
+                job.plan.width,
+                job.plan.height,
             )
+            job.export_usable = False
+            if job.raw_full_texture_export:
+                LOGGER.warning(
+                    "The export anchor could not run (%s), but the raw export "
+                    "exactly matches the %dx%d plan and remains available for "
+                    "opacity verification",
+                    exc,
+                    job.plan.width,
+                    job.plan.height,
+                )
+            else:
+                LOGGER.warning(
+                    "The export anchor could not run (%s); exports are not used on "
+                    "this job",
+                    exc,
+                )
             return
         job.export_usable = False
         LOGGER.warning(

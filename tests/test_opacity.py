@@ -58,6 +58,22 @@ def test_alpha_survives_loading_cropping_and_moving(tmp_path):
     np.testing.assert_array_equal(kept.window(1, 0, 2, 2).alpha_values, rgba[:, 1:3, 3])
 
 
+def test_exact_size_raw_export_survives_anchor_failure(monkeypatch):
+    painter, job = painter_job(0.9)
+    raw = exported(np.zeros((2, 4)))
+    job.export_usable = False
+    job.raw_full_texture_export = True
+    seen = []
+    monkeypatch.setattr(
+        painter,
+        "_export_texture",
+        lambda *a, **kw: seen.append(kw) or raw,
+    )
+
+    assert painter._export_sign(job, 0, why="opacity baseline") is raw
+    assert seen == [{"why": "opacity baseline", "raw": True}]
+
+
 def test_final_repair_fills_only_untouched_required_texels(monkeypatch):
     painter, job = painter_job()
     exports = iter((exported([[100, 0, 1, 200], [80, 90, 100, 0]]),
