@@ -1682,8 +1682,6 @@ class Painter:
                 raise ValueError("Calibrate Rust's Opacity value box when opacity is below 1")
             if target.download_button is None:
                 raise ValueError("Translucent painting needs the Download button calibrated to check untouched texels")
-            if target.clear_button is None:
-                raise ValueError("Translucent painting needs the Clear button calibrated for the startup opacity probe")
         for label, rect in (("canvas", target.canvas), ("hex color box", target.hex_color_box)):
             if rect.width <= 0 or rect.height <= 0:
                 raise ValueError(f"{label} calibration must have positive dimensions")
@@ -1839,8 +1837,8 @@ class Painter:
                     self._select_brush(job)
                     # Disposable geometry/timing probes must be solid: export
                     # calibration recognizes their alpha-255 marks. The
-                    # selected translucent value is applied by _probe_opacity
-                    # after calibration and again before the first real stroke.
+                    # selected translucent value is applied after calibration
+                    # and again before the first real stroke.
                     self._apply_opacity(
                         job, self._pause_generation_value(),
                         opacity=1.0 if job.start_stroke == 0 else job.settings.brush_opacity,
@@ -1864,7 +1862,7 @@ class Painter:
                     self._calibrate_brush_for_plan(job)
                 self._adopt_native_plan(job)
                 if not resuming:
-                    self._probe_opacity(job)
+                    self._apply_opacity(job, self._pause_generation_value())
                 self._update_progress_state(
                     PainterState.RUNNING, "Painting", phase="paint"
                 )
@@ -2375,54 +2373,6 @@ class Painter:
                 box, job.settings.brush_opacity if opacity is None else opacity,
                 job.settings, epoch,
             )
-
-    def _probe_opacity(self, job: _Job) -> None:
-        """Read one application at the chosen opacity before fresh artwork.
-
-        This is never called on a resumed painting. Clear is authoritative:
-        Rust does not produce a downloadable painting for an empty canvas, so
-        trying to confirm either clear through an export would turn the
-        expected absence of a file into an error. The export between the two
-        clears only measures the probe dab.
-        """
-        if (
-            job.start_stroke > 0
-            or job.settings.brush_opacity == 1
-            or not self.input.emits_real_input
-        ):
-            return
-        import numpy as np
-
-        for attempt in range(self._CALIBRATION_ATTEMPTS):
-            try:
-                epoch = self._pause_generation_value()
-                self._update_progress_state(
-                    PainterState.RUNNING, "Checking brush opacity", phase="calibrate"
-                )
-                self._clear_canvas(job, quiet=True)
-                self._apply_opacity(job, epoch)
-                self._apply_brush_size(job, 1, epoch)
-                self._select_color(self._SWEEP_COLOR, job.target, job.settings, epoch, apply_correction=False)
-                grid = job.texel_grid
-                point = (
-                    grid.aim_pixel(grid.columns // 2, grid.rows // 2)
-                    if grid is not None else normalized_point(job.target.canvas, 0.5, 0.5)
-                )
-                point = (int(round(point[0])), int(round(point[1])))
-                self._screen_stroke(point, point, job.settings, epoch)
-                export = self._export_sign(job, epoch, why="opacity probe")
-                if export is None or not export.alpha_values.any():
-                    raise RuntimeError("The opacity probe did not appear in the texture export")
-                alpha = export.alpha_values[export.alpha_values > 0]
-                LOGGER.info(
-                    "Opacity %.2f: one dab reached %d texels, alpha median %.1f, maximum %d",
-                    job.settings.brush_opacity, alpha.size, float(np.median(alpha)), int(alpha.max()),
-                )
-                self._clear_canvas(job, quiet=True)
-                return
-            except _RetryAction:
-                if attempt + 1 == self._CALIBRATION_ATTEMPTS:
-                    raise RuntimeError("Opacity calibration was interrupted repeatedly; artwork was not started")
 
     # A first, throwaway stroke used only to learn the scale of the sign, so
     # the real probes can be placed around the brush the plan will ask for.
@@ -7149,6 +7099,7 @@ class Painter:
         import numpy as np
 
         from .verification import (
+            Mismatch,
             RECOLOR_MIN_CELL_PIXELS,
             UNRELIABLE_CAPTURE_FRACTION,
             classify_cells,
@@ -7279,6 +7230,20 @@ class Painter:
             epoch = self._pause_generation_value()
             export = self._export_sign(job, epoch, why=why)
             if export is not None:
+                if settings.brush_opacity < 1:
+                    blank = (indices >= 0) & ~np.asarray(
+                        export.coverage(settings.brush_opacity), dtype=np.bool_
+                    )
+                    return (
+                        Mismatch(
+                            cells=blank,
+                            blank=int(blank.sum()),
+                            wrong_color=0,
+                            unexplained=0,
+                        ),
+                        export.rgb,
+                        export,
+                    )
                 # Texel-exact: what was never painted, and what is the
                 # wrong colour, straight from the game's own texture.  The
                 # recolor gate applies here as on the screen path: a
@@ -7286,7 +7251,7 @@ class Painter:
                 # wrong-colour cells, it would smear the neighbours.
                 return (
                     classify_export(
-                        export.rgb, export.coverage(settings.brush_opacity), indices, palette, recolor=recolor
+                        export.rgb, export.painted, indices, palette, recolor=recolor
                     ),
                     export.rgb,
                     export,

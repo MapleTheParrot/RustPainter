@@ -166,29 +166,6 @@ def test_zero_opacity_is_formatted_as_zero_for_rust_input():
     assert format_brush_size(0) == "0"
 
 
-def test_opacity_probe_is_cleared_and_applies_requested_value(monkeypatch):
-    painter, job = painter_job()
-    values = []
-    clears = []
-    export_reasons = []
-    monkeypatch.setattr(painter, "_write_brush_size", lambda box, value, *a: values.append((box, value)))
-    monkeypatch.setattr(painter, "_clear_canvas", lambda *a, **kw: clears.append(1))
-    for name in ("_select_color", "_screen_stroke"):
-        monkeypatch.setattr(painter, name, lambda *a, **kw: None)
-    monkeypatch.setattr(
-        painter,
-        "_export_sign",
-        lambda *a, **kw: (
-            export_reasons.append(kw["why"])
-            or exported([[0, 0, 0, 0], [0, 100, 0, 0]])
-        ),
-    )
-    painter._probe_opacity(job)
-    assert values == [(job.target.opacity_box, 0.4)]
-    assert len(clears) == 2
-    assert export_reasons == ["opacity probe"]
-
-
 def test_opacity_field_types_fraction_and_commits_like_size(monkeypatch):
     painter, job = painter_job(0.9)
     keys = []
@@ -226,13 +203,6 @@ def test_opacity_is_reapplied_after_pause_before_next_stroke(monkeypatch):
     assert values == [0.4, 0.4]
 
 
-def test_resumed_job_never_probes_or_clears_opacity(monkeypatch):
-    painter, job = painter_job()
-    job.start_stroke = 1
-    monkeypatch.setattr(painter, "_clear_canvas", lambda *a, **kw: pytest.fail("Must preserve resumed artwork"))
-    painter._probe_opacity(job)
-
-
 def test_opacity_settings_persist_and_old_settings_default_to_solid(tmp_path):
     from app.settings import SettingsStore
     store = SettingsStore(tmp_path / "settings.json")
@@ -253,7 +223,6 @@ def test_fully_resumed_job_keeps_opacity_without_startup_probe(monkeypatch):
     for name in ("_checkpoint", "_confirm_painting_ui", "_select_brush", "_prepare_resumed_sign",
                  "_adopt_native_plan", "_execute_plan", "_verify_and_touch_up"):
         monkeypatch.setattr(painter, name, lambda *a, **kw: None)
-    monkeypatch.setattr(painter, "_probe_opacity", lambda *a: pytest.fail("Never probe resumed artwork"))
     painter._run_job()
     assert painter.state is PainterState.COMPLETED
     assert values == [0.4]
@@ -276,8 +245,6 @@ def test_fresh_job_calibrates_solid_then_applies_selected_opacity(monkeypatch):
         "_verify_and_touch_up",
     ):
         monkeypatch.setattr(painter, name, lambda *a, **kw: None)
-    monkeypatch.setattr(painter, "_probe_opacity", lambda job: painter._apply_opacity(job, 0))
-
     painter._run_job()
 
     assert values == [1.0, 0.9]
