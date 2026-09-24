@@ -169,39 +169,24 @@ def test_zero_opacity_is_formatted_as_zero_for_rust_input():
 def test_opacity_probe_is_cleared_and_applies_requested_value(monkeypatch):
     painter, job = painter_job()
     values = []
-    monkeypatch.setattr(painter, "_write_brush_size", lambda box, value, *a: values.append((box, value)))
-    for name in ("_clear_canvas", "_select_color", "_screen_stroke"):
-        monkeypatch.setattr(painter, name, lambda *a, **kw: None)
-    exports = iter((exported(np.zeros((2, 4))), exported([[0, 0, 0, 0], [0, 100, 0, 0]]), exported(np.zeros((2, 4)))))
-    monkeypatch.setattr(painter, "_export_sign", lambda *a, **kw: next(exports))
-    painter._probe_opacity(job)
-    assert values == [(job.target.opacity_box, 0.4)]
-
-
-def test_opacity_probe_retries_a_stale_nonclear_baseline(monkeypatch):
-    painter, job = painter_job(0.9)
-    values = []
     clears = []
-    monkeypatch.setattr(
-        painter, "_write_brush_size", lambda box, value, *a: values.append(value)
-    )
+    export_reasons = []
+    monkeypatch.setattr(painter, "_write_brush_size", lambda box, value, *a: values.append((box, value)))
     monkeypatch.setattr(painter, "_clear_canvas", lambda *a, **kw: clears.append(1))
     for name in ("_select_color", "_screen_stroke"):
         monkeypatch.setattr(painter, name, lambda *a, **kw: None)
-    exports = iter(
-        (
-            exported([[0, 0, 0, 0], [0, 10, 0, 0]]),  # stale first baseline
-            exported(np.zeros((2, 4))),
-            exported([[0, 0, 0, 0], [0, 100, 0, 0]]),
-            exported(np.zeros((2, 4))),
-        )
+    monkeypatch.setattr(
+        painter,
+        "_export_sign",
+        lambda *a, **kw: (
+            export_reasons.append(kw["why"])
+            or exported([[0, 0, 0, 0], [0, 100, 0, 0]])
+        ),
     )
-    monkeypatch.setattr(painter, "_export_sign", lambda *a, **kw: next(exports))
-
     painter._probe_opacity(job)
-
-    assert values == [0.9]
-    assert len(clears) == 3
+    assert values == [(job.target.opacity_box, 0.4)]
+    assert len(clears) == 2
+    assert export_reasons == ["opacity probe"]
 
 
 def test_opacity_field_types_fraction_and_commits_like_size(monkeypatch):

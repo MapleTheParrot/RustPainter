@@ -2379,9 +2379,11 @@ class Painter:
     def _probe_opacity(self, job: _Job) -> None:
         """Read one application at the chosen opacity before fresh artwork.
 
-        This is never called on a resumed painting. The probe is cleared
-        before execution, and its measured alpha is diagnostic, not a target
-        to build up to by repeated repairs.
+        This is never called on a resumed painting. Clear is authoritative:
+        Rust does not produce a downloadable painting for an empty canvas, so
+        trying to confirm either clear through an export would turn the
+        expected absence of a file into an error. The export between the two
+        clears only measures the probe dab.
         """
         if (
             job.start_stroke > 0
@@ -2398,20 +2400,6 @@ class Painter:
                     PainterState.RUNNING, "Checking brush opacity", phase="calibrate"
                 )
                 self._clear_canvas(job, quiet=True)
-                baseline = self._export_sign(job, epoch, why="opacity probe baseline")
-                if baseline is None or baseline.alpha_values.any():
-                    if attempt + 1 == self._CALIBRATION_ATTEMPTS:
-                        raise RuntimeError(
-                            "Could not confirm a clear texture for the opacity probe "
-                            f"after {self._CALIBRATION_ATTEMPTS} attempts"
-                        )
-                    LOGGER.warning(
-                        "Opacity probe baseline was not clear on attempt %d of %d; "
-                        "clearing and exporting it again",
-                        attempt + 1,
-                        self._CALIBRATION_ATTEMPTS,
-                    )
-                    continue
                 self._apply_opacity(job, epoch)
                 self._apply_brush_size(job, 1, epoch)
                 self._select_color(self._SWEEP_COLOR, job.target, job.settings, epoch, apply_correction=False)
@@ -2431,20 +2419,6 @@ class Painter:
                     job.settings.brush_opacity, alpha.size, float(np.median(alpha)), int(alpha.max()),
                 )
                 self._clear_canvas(job, quiet=True)
-                cleared = self._export_sign(job, epoch, why="opacity probe cleared")
-                if cleared is None or cleared.alpha_values.any():
-                    if attempt + 1 == self._CALIBRATION_ATTEMPTS:
-                        raise RuntimeError(
-                            "The opacity probe has not cleared from the texture after "
-                            f"{self._CALIBRATION_ATTEMPTS} attempts; artwork was not started"
-                        )
-                    LOGGER.warning(
-                        "The opacity probe did not clear on attempt %d of %d; retrying "
-                        "the full clear and probe cycle",
-                        attempt + 1,
-                        self._CALIBRATION_ATTEMPTS,
-                    )
-                    continue
                 return
             except _RetryAction:
                 if attempt + 1 == self._CALIBRATION_ATTEMPTS:
