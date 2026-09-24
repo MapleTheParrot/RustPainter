@@ -162,6 +162,22 @@ def test_opacity_probe_is_cleared_and_applies_requested_value(monkeypatch):
     assert values == [(job.target.opacity_box, 0.4)]
 
 
+def test_opacity_field_types_fraction_and_commits_like_size(monkeypatch):
+    painter, job = painter_job(0.9)
+    keys = []
+    monkeypatch.setattr(painter, "_safe_click", lambda *a, **kw: None)
+    monkeypatch.setattr(painter, "_interruptible_sleep", lambda *a, **kw: None)
+    monkeypatch.setattr(painter, "_press_field_key", lambda key, epoch: keys.append(key))
+
+    painter._apply_opacity(job, 0)
+
+    assert keys == (
+        ["BACKSPACE"] * 6
+        + ["DELETE"] * 6
+        + ["0", painter._VK_PERIOD, "9", "ENTER"]
+    )
+
+
 def test_opacity_calibration_is_saved_with_profile():
     _, job = painter_job()
     profile = CalibrationProfile.new("Opacity", opacity_box=job.target.opacity_box)

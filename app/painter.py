@@ -1829,11 +1829,12 @@ class Painter:
             while True:
                 try:
                     self._select_brush(job)
-                    # Geometry/timing probes rely on solid coverage. Artwork
-                    # applies its own opacity after calibration, per epoch.
+                    # Apply the user's value immediately. The opacity field
+                    # follows the same replacement/Enter path as Size; do not
+                    # silently substitute a solid coat during startup.
                     self._apply_opacity(
                         job, self._pause_generation_value(),
-                        opacity=1.0 if job.start_stroke == 0 else job.settings.brush_opacity,
+                        opacity=job.settings.brush_opacity,
                     )
                     break
                 except _RetryAction:
