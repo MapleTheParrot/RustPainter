@@ -162,6 +162,32 @@ def test_opacity_probe_is_cleared_and_applies_requested_value(monkeypatch):
     assert values == [(job.target.opacity_box, 0.4)]
 
 
+def test_opacity_probe_retries_a_stale_nonclear_baseline(monkeypatch):
+    painter, job = painter_job(0.9)
+    values = []
+    clears = []
+    monkeypatch.setattr(
+        painter, "_write_brush_size", lambda box, value, *a: values.append(value)
+    )
+    monkeypatch.setattr(painter, "_clear_canvas", lambda *a, **kw: clears.append(1))
+    for name in ("_select_color", "_screen_stroke"):
+        monkeypatch.setattr(painter, name, lambda *a, **kw: None)
+    exports = iter(
+        (
+            exported([[0, 0, 0, 0], [0, 10, 0, 0]]),  # stale first baseline
+            exported(np.zeros((2, 4))),
+            exported([[0, 0, 0, 0], [0, 100, 0, 0]]),
+            exported(np.zeros((2, 4))),
+        )
+    )
+    monkeypatch.setattr(painter, "_export_sign", lambda *a, **kw: next(exports))
+
+    painter._probe_opacity(job)
+
+    assert values == [0.9]
+    assert len(clears) == 3
+
+
 def test_opacity_field_types_fraction_and_commits_like_size(monkeypatch):
     painter, job = painter_job(0.9)
     keys = []
@@ -230,3 +256,27 @@ def test_fully_resumed_job_keeps_opacity_without_startup_probe(monkeypatch):
     painter._run_job()
     assert painter.state is PainterState.COMPLETED
     assert values == [0.4]
+
+
+def test_fresh_job_calibrates_solid_then_applies_selected_opacity(monkeypatch):
+    painter, job = painter_job(0.9)
+    job.settings = replace(job.settings, countdown_seconds=0)
+    values = []
+    monkeypatch.setattr(
+        painter, "_write_brush_size", lambda box, value, *a: values.append(value)
+    )
+    for name in (
+        "_checkpoint",
+        "_confirm_painting_ui",
+        "_select_brush",
+        "_calibrate_brush_for_plan",
+        "_adopt_native_plan",
+        "_execute_plan",
+        "_verify_and_touch_up",
+    ):
+        monkeypatch.setattr(painter, name, lambda *a, **kw: None)
+    monkeypatch.setattr(painter, "_probe_opacity", lambda job: painter._apply_opacity(job, 0))
+
+    painter._run_job()
+
+    assert values == [1.0, 0.9]

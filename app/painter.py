@@ -1829,12 +1829,13 @@ class Painter:
             while True:
                 try:
                     self._select_brush(job)
-                    # Apply the user's value immediately. The opacity field
-                    # follows the same replacement/Enter path as Size; do not
-                    # silently substitute a solid coat during startup.
+                    # Disposable geometry/timing probes must be solid: export
+                    # calibration recognizes their alpha-255 marks. The
+                    # selected translucent value is applied by _probe_opacity
+                    # after calibration and again before the first real stroke.
                     self._apply_opacity(
                         job, self._pause_generation_value(),
-                        opacity=job.settings.brush_opacity,
+                        opacity=1.0 if job.start_stroke == 0 else job.settings.brush_opacity,
                     )
                     break
                 except _RetryAction:
@@ -2391,7 +2392,18 @@ class Painter:
                 self._clear_canvas(job, quiet=True)
                 baseline = self._export_sign(job, epoch, why="opacity probe baseline")
                 if baseline is None or baseline.alpha_values.any():
-                    raise RuntimeError("Could not confirm a clear texture for the opacity probe")
+                    if attempt + 1 == self._CALIBRATION_ATTEMPTS:
+                        raise RuntimeError(
+                            "Could not confirm a clear texture for the opacity probe "
+                            f"after {self._CALIBRATION_ATTEMPTS} attempts"
+                        )
+                    LOGGER.warning(
+                        "Opacity probe baseline was not clear on attempt %d of %d; "
+                        "clearing and exporting it again",
+                        attempt + 1,
+                        self._CALIBRATION_ATTEMPTS,
+                    )
+                    continue
                 self._apply_opacity(job, epoch)
                 self._apply_brush_size(job, 1, epoch)
                 self._select_color(self._SWEEP_COLOR, job.target, job.settings, epoch, apply_correction=False)
@@ -2413,7 +2425,18 @@ class Painter:
                 self._clear_canvas(job, quiet=True)
                 cleared = self._export_sign(job, epoch, why="opacity probe cleared")
                 if cleared is None or cleared.alpha_values.any():
-                    raise RuntimeError("The opacity probe has not cleared from the texture; artwork was not started")
+                    if attempt + 1 == self._CALIBRATION_ATTEMPTS:
+                        raise RuntimeError(
+                            "The opacity probe has not cleared from the texture after "
+                            f"{self._CALIBRATION_ATTEMPTS} attempts; artwork was not started"
+                        )
+                    LOGGER.warning(
+                        "The opacity probe did not clear on attempt %d of %d; retrying "
+                        "the full clear and probe cycle",
+                        attempt + 1,
+                        self._CALIBRATION_ATTEMPTS,
+                    )
+                    continue
                 return
             except _RetryAction:
                 if attempt + 1 == self._CALIBRATION_ATTEMPTS:
