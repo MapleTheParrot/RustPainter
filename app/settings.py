@@ -43,7 +43,11 @@ QUALITY_PRESETS: dict[str, dict[str, int]] = {
 # 0 is "Unlimited": no palette cap at all - every distinct color the picker
 # can reach paints separately, at a picker trip per color.  Counts past 256
 # are cut by the app's own median cut; Pillow's quantizers stop at 256.
-SUPPORTED_COLOR_COUNTS = {0, 8, 16, 24, 32, 48, 64, 96, 128, 256, 384, 512, 768, 1024}
+COLOR_COUNT_OPTIONS = (
+    8, 16, 24, 32, 48, 64, 96, 128, 256, 384, 512, 768, 1024,
+    1536, 2048, 3072, 4096,
+)
+SUPPORTED_COLOR_COUNTS = {0, *COLOR_COUNT_OPTIONS}
 
 # New installs start at 256: the richest palette whose picker-trip cost
 # stays a rounding error of the paint time.  Fewer colors is a deliberate

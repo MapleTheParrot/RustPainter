@@ -134,7 +134,12 @@ from app.resume_record import (
     plan_prefix_labels,
     record_for_job,
 )
-from app.settings import DEFAULT_COLOR_COUNT, SettingsStore, default_settings
+from app.settings import (
+    COLOR_COUNT_OPTIONS,
+    DEFAULT_COLOR_COUNT,
+    SettingsStore,
+    default_settings,
+)
 from app.sign_catalog import (
     SignCatalogEntry,
     catalog_entry,
@@ -2422,7 +2427,7 @@ class MainWindow(QMainWindow):
         # that shows the change; the settings pages hold what changes only
         # how it is painted.
         self.color_count_combo = NoWheelComboBox()
-        for value in (8, 16, 24, 32, 48, 64, 96, 128, 256, 384, 512, 768, 1024):
+        for value in COLOR_COUNT_OPTIONS:
             self.color_count_combo.addItem(str(value), value)
         self.color_count_combo.addItem("Unlimited", 0)
         self._set_combo_data(self.color_count_combo, DEFAULT_COLOR_COUNT)

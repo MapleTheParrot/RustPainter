@@ -5,6 +5,7 @@ import json
 import pytest
 
 from app.settings import (
+    COLOR_COUNT_OPTIONS,
     DEFAULT_COLOR_COUNT,
     DEFAULT_SETTINGS,
     SETTINGS_SCHEMA_VERSION,
@@ -12,6 +13,10 @@ from app.settings import (
     SettingsStore,
     default_settings,
 )
+
+
+def test_color_count_options_extend_to_processing_limit() -> None:
+    assert COLOR_COUNT_OPTIONS[-5:] == (1024, 1536, 2048, 3072, 4096)
 
 
 def _text_layer(**overrides):
