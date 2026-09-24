@@ -373,7 +373,7 @@ class PainterSettings:
     logical_pixel_spacing: float = 1.0
     apply_brush_size: bool = False
     # Fixed for the job, including resumed sessions and repairs.
-    brush_opacity: float = 100.0
+    brush_opacity: float = 1.0
     # Prefer a passive sign-edge validation and the profile's saved model/grid.
     # A missing or mismatched measurement automatically runs the full probes.
     reuse_calibration: bool = True
@@ -492,9 +492,9 @@ class PainterSettings:
         if (
             isinstance(self.brush_opacity, bool)
             or not isinstance(self.brush_opacity, (int, float))
-            or not 1 <= self.brush_opacity <= 100
+            or not 0 <= self.brush_opacity <= 1
         ):
-            raise ValueError("brush_opacity must be a number between 1 and 100")
+            raise ValueError("brush_opacity must be a number between 0 and 1")
         positive = {
             "stroke_speed_pixels_per_second": self.stroke_speed_pixels_per_second,
             "stroke_interpolation_step_pixels": self.stroke_interpolation_step_pixels,
@@ -581,7 +581,7 @@ class PainterSettings:
             ),
             logical_pixel_spacing=float(pick(painting, "logical_pixel_spacing", 1.0)),
             apply_brush_size=bool(pick(painting, "apply_brush_size", False)),
-            brush_opacity=pick(painting, "brush_opacity", 100.0),
+            brush_opacity=pick(painting, "brush_opacity", 1.0),
             reuse_calibration=bool(pick(painting, "reuse_calibration", True)),
             measure_texel_grid=bool(pick(painting, "measure_texel_grid", True)),
             use_line_tool=bool(pick(painting, "use_line_tool", True)),
@@ -1669,9 +1669,9 @@ class Painter:
             target.opacity_box.width <= 0 or target.opacity_box.height <= 0
         ):
             raise ValueError("Opacity box calibration must have positive dimensions")
-        if settings.brush_opacity < 100 and getattr(self.input, "emits_real_input", True):
+        if settings.brush_opacity < 1 and getattr(self.input, "emits_real_input", True):
             if target.opacity_box is None:
-                raise ValueError("Calibrate Rust's Opacity value box before painting below 100% opacity")
+                raise ValueError("Calibrate Rust's Opacity value box when opacity is below 1")
             if target.download_button is None:
                 raise ValueError("Translucent painting needs the Download button calibrated to check untouched texels")
             if target.clear_button is None:
@@ -1833,7 +1833,7 @@ class Painter:
                     # applies its own opacity after calibration, per epoch.
                     self._apply_opacity(
                         job, self._pause_generation_value(),
-                        opacity=100.0 if job.start_stroke == 0 else job.settings.brush_opacity,
+                        opacity=1.0 if job.start_stroke == 0 else job.settings.brush_opacity,
                     )
                     break
                 except _RetryAction:
@@ -2375,7 +2375,7 @@ class Painter:
         """
         if (
             job.start_stroke > 0
-            or job.settings.brush_opacity == 100
+            or job.settings.brush_opacity == 1
             or not self.input.emits_real_input
         ):
             return
@@ -2406,7 +2406,7 @@ class Painter:
                     raise RuntimeError("The opacity probe did not appear in the texture export")
                 alpha = export.alpha_values[export.alpha_values > 0]
                 LOGGER.info(
-                    "Opacity %.2f%%: one dab reached %d texels, alpha median %.1f, maximum %d",
+                    "Opacity %.2f: one dab reached %d texels, alpha median %.1f, maximum %d",
                     job.settings.brush_opacity, alpha.size, float(np.median(alpha)), int(alpha.max()),
                 )
                 self._clear_canvas(job, quiet=True)
@@ -3614,7 +3614,7 @@ class Painter:
         """
 
         grid = job.texel_grid
-        single_coat = job.settings.brush_opacity < 100
+        single_coat = job.settings.brush_opacity < 1
         if grid is None or not grid.agrees_with(job.target.canvas):
             if single_coat and job.stroke_origins is None:
                 before = job.plan
@@ -6353,7 +6353,7 @@ class Painter:
         if not settings.confirm_strokes:
             skip("turned off")
             return None
-        if settings.brush_opacity < 100:
+        if settings.brush_opacity < 1:
             skip("translucent paint is checked by texture alpha")
             return None
         if not getattr(self.input, "emits_real_input", True):
@@ -7041,7 +7041,7 @@ class Painter:
             judgeable = (final_group >= 0) & (final_group < groups_done)
             painted = (
                 export.coverage(job.settings.brush_opacity)
-                if job is not None and job.settings.brush_opacity < 100
+                if job is not None and job.settings.brush_opacity < 1
                 else export.painted
             )
             miss = judgeable & ~np.asarray(painted, dtype=np.bool_)
@@ -7060,7 +7060,7 @@ class Painter:
             if job is not None:
                 if job.refilled is not None:
                     again = int((miss & job.refilled).sum())
-                    if again and job.settings.brush_opacity == 100:
+                    if again and job.settings.brush_opacity == 1:
                         # A refill that came back bare was aimed where the
                         # last one was; where the export shows it landed
                         # says which way to aim it next (live: 1,558 cells
@@ -7191,11 +7191,11 @@ class Painter:
         # failed XXL run this guards classified 142,439 good painted texels
         # as wrong while its alpha identified 17,558 real holes.
         recolor = (
-            settings.brush_opacity == 100
+            settings.brush_opacity == 1
             and cell_pixels >= RECOLOR_MIN_CELL_PIXELS
             and overshoot <= self._DETAIL_OVERSHOOT_LIMIT
         )
-        if settings.brush_opacity < 100:
+        if settings.brush_opacity < 1:
             LOGGER.info("Verification will preserve translucent paint and fill only alpha-zero texels")
         elif not recolor:
             LOGGER.info(
@@ -7271,7 +7271,7 @@ class Painter:
                     export.rgb,
                     export,
                 )
-            if settings.brush_opacity < 100:
+            if settings.brush_opacity < 1:
                 raise RuntimeError(
                     "The texture export is unavailable; translucent paint cannot be "
                     "checked safely from a screenshot. No opacity-building repairs were made."
@@ -7306,7 +7306,7 @@ class Painter:
                 verdict, sampled, export = read_sign(
                     f"verification audit {audit_number}"
                 )
-                if export is not None and previous_targets is not None and settings.brush_opacity == 100:
+                if export is not None and previous_targets is not None and settings.brush_opacity == 1:
                     self._learn_cell_nudges(
                         export,
                         indices,
@@ -7398,7 +7398,7 @@ class Painter:
                         "The final screen capture is unreliable; the painting "
                         "could not be verified as complete."
                     )
-                if settings.brush_opacity == 100 and previous_repaint is not None and not exact and (
+                if settings.brush_opacity == 1 and previous_repaint is not None and not exact and (
                     not native or export is None or audit_number >= 3
                 ):
                     # A bigger brush covers a logical cell of several texels
@@ -7418,7 +7418,7 @@ class Painter:
                     )
                 previous_repaint = mismatch.copy()
                 previous_targets = mismatch.copy()
-                if not exact and settings.brush_opacity == 100:
+                if not exact and settings.brush_opacity == 1:
                     # The batches, re-aims and Size ladder exist for stamps
                     # that cannot be trusted to land; a swept map with the
                     # one-texel brush lands them, so the pass paints whole.

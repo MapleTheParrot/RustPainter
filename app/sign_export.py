@@ -71,9 +71,9 @@ class SignExport:
             else np.where(self.painted, 255, 0).astype(np.uint8)
         )
 
-    def coverage(self, opacity: float = 100.0) -> np.ndarray:
+    def coverage(self, opacity: float = 1.0) -> np.ndarray:
         """Translucent artwork needs presence, not repeated coats of paint."""
-        return self.alpha_values > 0 if opacity < 100.0 else self.painted
+        return self.alpha_values > 0 if opacity < 1.0 else self.painted
 
     @property
     def columns(self) -> int:

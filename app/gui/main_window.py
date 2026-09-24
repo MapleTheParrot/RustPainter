@@ -587,7 +587,7 @@ def _compose_checker_backdrop(
 
 def _build_simulation_image(
     processed: ProcessedImage, correction: ColorCorrectionModel | None = None,
-    opacity: float = 100.0,
+    opacity: float = 1.0,
 ) -> Image.Image:
     """Build the checker-backed preview of the plan's logical target."""
 
@@ -596,13 +596,13 @@ def _build_simulation_image(
         np.asarray(processed.paint_mask, dtype=np.bool_),
         correction,
     )
-    if opacity == 100:
+    if opacity == 1:
         return solid
     bare = _compose_checker_backdrop(
         np.zeros((processed.height, processed.width, 3), dtype=np.uint8),
         np.zeros((processed.height, processed.width), dtype=np.bool_),
     )
-    return Image.blend(bare, solid, opacity / 100.0)
+    return Image.blend(bare, solid, opacity)
 
 
 def _build_plan_prefix_image(
@@ -724,7 +724,7 @@ class _ImageWorker(QRunnable):
         color_correction: ColorCorrectionModel | None = None,
         paint_mode: str = PaintMode.EXACT.value,
         capabilities: BrushCapabilities | None = None,
-        brush_opacity: float = 100.0,
+        brush_opacity: float = 1.0,
     ) -> None:
         super().__init__()
         self.serial = serial
@@ -762,7 +762,7 @@ class _ImageWorker(QRunnable):
             self.signals.stage.emit(self.serial, "Building paint strokes…")
             if mode is PaintMode.EXACT:
                 plan = generate_paint_plan(
-                    processed, overpaint_gap=0 if self.brush_opacity < 100 else self.overpaint_gap
+                    processed, overpaint_gap=0 if self.brush_opacity < 1 else self.overpaint_gap
                 )
                 unmerged_stroke_count = (
                     plan.stroke_count
@@ -774,7 +774,7 @@ class _ImageWorker(QRunnable):
                 optimizer_options = mode_options(
                     mode, preserve_dither=self.options.dither
                 )
-                if self.brush_opacity < 100:
+                if self.brush_opacity < 1:
                     optimizer_options = replace(
                         optimizer_options, overpaint_gap=0, brush_diameters=()
                     )
@@ -2396,10 +2396,12 @@ class MainWindow(QMainWindow):
         )
         self.quality_combo.setCurrentText("Balanced")
         self.paint_mode_combo = NoWheelComboBox()
-        self.brush_opacity_spin = self._double_spin(1.0, 100.0, 100.0, 1.0, " %")
+        self.brush_opacity_spin = self._double_spin(0.0, 1.0, 1.0, 0.01, "")
+        self.brush_opacity_spin.setDecimals(2)
         self.brush_opacity_spin.setToolTip(
             "Opacity applied in Rust, including repairs and resumed paintings.\n"
-            "Below 100%, repairs fill untouched texels without building up\n"
+            "Enter the same 0 to 1 value used by Rust (for example, 0.4).\n"
+            "Below 1, repairs fill untouched texels without building up\n"
             "translucent paint. Calibrate the Opacity value box in Setup.\n"
             "The preview shows one coat; overlapping brush marks can look denser."
         )
@@ -6137,7 +6139,7 @@ class MainWindow(QMainWindow):
         rgb = np.asarray(processed.image.convert("RGB"), dtype=np.uint8)
         if correction is not None:
             rgb = _predicted_sign_colors(rgb, mask, correction)
-        alpha = np.where(mask, round(255 * self.brush_opacity_spin.value() / 100), 0).astype(np.uint8)
+        alpha = np.where(mask, round(255 * self.brush_opacity_spin.value()), 0).astype(np.uint8)
         return Image.fromarray(np.dstack((rgb, alpha)), mode="RGBA")
 
     def _last_preview_directory(self) -> Path:
@@ -7145,7 +7147,7 @@ class MainWindow(QMainWindow):
                 float(painting.get("stroke_interpolation_step_pixels", 4.0))
             )
             self.apply_brush_check.setChecked(bool(painting.get("apply_brush_size", True)))
-            self.brush_opacity_spin.setValue(float(painting.get("brush_opacity", 100.0)))
+            self.brush_opacity_spin.setValue(float(painting.get("brush_opacity", 1.0)))
             self.reuse_calibration_check.setChecked(
                 bool(painting.get("reuse_calibration", True))
             )
@@ -9134,10 +9136,10 @@ class MainWindow(QMainWindow):
     def _start_blocked_reason(self, profile_ready: bool, paused: bool) -> str:
         if (
             not self.dry_run_check.isChecked()
-            and self.brush_opacity_spin.value() < 100
+            and self.brush_opacity_spin.value() < 1
             and self._profile_rect("opacity_box") is None
         ):
-            return "Calibrate the Opacity value box before painting below 100% opacity."
+            return "Calibrate the Opacity value box when opacity is below 1."
         if self._painter_is_active() and not paused:
             return "A paint job is already running."
         if self._countdown and self._countdown.isVisible():
@@ -9611,8 +9613,8 @@ class MainWindow(QMainWindow):
                 "Rust's clear button must be calibrated before painting."
             ),
         }
-        if self.brush_opacity_spin.value() < 100:
-            required["opacity_box"] = "Calibrate Rust's numeric Opacity field before painting below 100% opacity."
+        if self.brush_opacity_spin.value() < 1:
+            required["opacity_box"] = "Calibrate Rust's numeric Opacity field when opacity is below 1."
         for name in names:
             rectangle = getattr(profile, name, None)
             if rectangle is None:

@@ -548,7 +548,7 @@ def format_brush_size(size: float) -> str:
     """
 
     text = f"{size:.2f}".rstrip("0").rstrip(".")
-    return text or "1"
+    return text or "0"
 
 
 def _fit_line(

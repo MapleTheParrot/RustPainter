@@ -65,12 +65,12 @@ def window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qtbot):
 
 def test_brush_opacity_preview_settings_and_calibration(window, monkeypatch):
     before = window._plan_cache_key()
-    window.brush_opacity_spin.setValue(40)
+    window.brush_opacity_spin.setValue(0.4)
     window._processed = ProcessedImage(
         Image.new("RGB", (2, 1), (200, 30, 30)), np.array([[True, False]]), 1
     )
     assert window._plan_cache_key() != before
-    assert window._settings_document()["painting"]["brush_opacity"] == 40
+    assert window._settings_document()["painting"]["brush_opacity"] == 0.4
     exported = window._preview_export_image(True)
     assert np.asarray(exported)[:, :, 3].tolist() == [[102, 0]]
     preview = window._preview_export_image(False)
@@ -84,9 +84,9 @@ def test_brush_opacity_preview_settings_and_calibration(window, monkeypatch):
     assert not window.brush_opacity_spin.isEnabled()
     window._set_job_controls_locked(False)
     settings = window._settings_document()
-    window.brush_opacity_spin.setValue(100)
+    window.brush_opacity_spin.setValue(1)
     window._apply_settings(settings)
-    assert window.brush_opacity_spin.value() == 40
+    assert window.brush_opacity_spin.value() == 0.4
 
 
 @pytest.mark.parametrize("mode", ["exact", "quality", "balanced", "fast"])
@@ -103,7 +103,7 @@ def test_opacity_planning_visits_each_texel_once(mode, qtbot):
         1, source, ImageProcessOptions(24, 12, color_count=2),
         overpaint_gap=None, paint_mode=mode,
         capabilities=BrushCapabilities(sizing=True, cell_pixels=10, max_brush_pixels=100),
-        brush_opacity=40,
+        brush_opacity=0.4,
     )
     completed, failed = [], []
     worker.signals.completed.connect(completed.append)

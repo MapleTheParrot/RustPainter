@@ -28,7 +28,7 @@ DEFAULT_EXPECTED_PROCESS_NAME = "RustClient.exe"
 # 2: stroke merging defaults on.  Merging never changes the painted result,
 #    only how many strokes it takes, so a saved "off" from before that was
 #    understood is lifted to "balanced" once.
-SETTINGS_SCHEMA_VERSION = 3
+SETTINGS_SCHEMA_VERSION = 4
 DEFAULT_SETTINGS_PATH = Path(__file__).resolve().parent.parent / "data" / "settings.json"
 
 
@@ -135,7 +135,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     },
     "painting": {
         "apply_brush_size": True,
-        "brush_opacity": 100.0,
+        "brush_opacity": 1.0,
         # Reuse a saved brush/grid measurement when a passive edge check proves
         # the same sign is still aligned. Any doubt falls back to full probes.
         "reuse_calibration": True,
@@ -238,7 +238,9 @@ def default_settings() -> dict[str, Any]:
     return deepcopy(DEFAULT_SETTINGS)
 
 
-def _migrate(settings: dict[str, Any], stored_version: Any) -> None:
+def _migrate(
+    settings: dict[str, Any], stored_version: Any, stored: Mapping[str, Any]
+) -> None:
     """Bring a settings document saved by an older schema up to date."""
 
     try:
@@ -258,6 +260,17 @@ def _migrate(settings: dict[str, Any], stored_version: Any) -> None:
     # UI scale is entirely owned by the player. Older builds temporarily
     # changed it through Rust's console and stored restoration settings.
     settings.pop("game", None)
+    if version < 4:
+        painting = settings.get("painting")
+        stored_painting = stored.get("painting")
+        if (
+            isinstance(painting, dict)
+            and isinstance(stored_painting, Mapping)
+            and "brush_opacity" in stored_painting
+        ):
+            opacity = painting.get("brush_opacity")
+            if isinstance(opacity, (int, float)) and not isinstance(opacity, bool):
+                painting["brush_opacity"] = opacity / 100.0
 
 
 def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
@@ -493,13 +506,13 @@ def _validate(settings: Mapping[str, Any]) -> None:
             raise SettingsError(f"painting.{key} cannot be negative")
     if not isinstance(painting.get("apply_brush_size"), bool):
         raise SettingsError("painting.apply_brush_size must be true or false")
-    opacity = painting.get("brush_opacity", 100.0)
+    opacity = painting.get("brush_opacity", 1.0)
     if (
         isinstance(opacity, bool)
         or not isinstance(opacity, (int, float))
-        or not 1 <= opacity <= 100
+        or not 0 <= opacity <= 1
     ):
-        raise SettingsError("painting.brush_opacity must be a number from 1 to 100")
+        raise SettingsError("painting.brush_opacity must be a number from 0 to 1")
     if not isinstance(painting.get("reuse_calibration"), bool):
         raise SettingsError("painting.reuse_calibration must be true or false")
     if not isinstance(painting.get("measure_texel_grid"), bool):
@@ -678,7 +691,7 @@ class SettingsStore:
                 raw = dict(raw)
                 raw["schema_version"] = raw.pop("schemaVersion")
             result = _deep_merge(self.defaults, raw)
-            _migrate(result, raw.get("schema_version"))
+            _migrate(result, raw.get("schema_version"), raw)
             result["schema_version"] = SETTINGS_SCHEMA_VERSION
             _validate(result)
             return result

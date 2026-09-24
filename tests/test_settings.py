@@ -235,6 +235,19 @@ def test_stroke_merging_switched_off_under_the_old_schema_is_lifted_to_balanced(
     assert SettingsStore(path).load()["painting"]["stroke_merge_mode"] == "off"
 
 
+def test_percent_opacity_from_old_schema_is_migrated_to_rust_fraction(tmp_path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps({"schema_version": 3, "painting": {"brush_opacity": 40}}),
+        encoding="utf-8",
+    )
+    assert SettingsStore(path).load()["painting"]["brush_opacity"] == 0.4
+
+    # An old document without the field inherits today's fully opaque default.
+    path.write_text(json.dumps({"schema_version": 3}), encoding="utf-8")
+    assert SettingsStore(path).load()["painting"]["brush_opacity"] == 1
+
+
 def test_checking_each_color_is_off_by_default_and_reading_picks_back_is_on() -> None:
     from app.painter import PainterSettings
     from app.settings import default_settings

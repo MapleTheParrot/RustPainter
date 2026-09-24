@@ -35,7 +35,7 @@ LOGGER = logging.getLogger("rust_painter.resume")
 RESUME_RECORD_SCHEMA = 1
 
 
-def plan_fingerprint(plan: PaintPlan, *, brush_opacity: float = 100.0) -> str:
+def plan_fingerprint(plan: PaintPlan, *, brush_opacity: float = 1.0) -> str:
     """A hash of everything that gives a stroke index its meaning.
 
     The canvas size, and every group's colour, brush diameter, and strokes
@@ -46,7 +46,7 @@ def plan_fingerprint(plan: PaintPlan, *, brush_opacity: float = 100.0) -> str:
     digest = hashlib.sha256()
     # Preserve old solid-paint session keys. Different translucent coats
     # cannot resume each other even when their stroke geometry is identical.
-    if brush_opacity != 100.0:
+    if brush_opacity != 1.0:
         digest.update(b"opacity")
         digest.update(struct.pack("<d", float(brush_opacity)))
     digest.update(struct.pack("<II", int(plan.width), int(plan.height)))
@@ -247,7 +247,7 @@ def record_for_job(
     now = _timestamp()
     painting = (settings or {}).get("painting", settings or {})
     return ResumeRecord(
-        fingerprint=plan_fingerprint(plan, brush_opacity=painting.get("brush_opacity", 100.0)),
+        fingerprint=plan_fingerprint(plan, brush_opacity=painting.get("brush_opacity", 1.0)),
         total_strokes=plan.stroke_count,
         completed_strokes=int(completed_strokes),
         total_colors=len(plan.color_groups),

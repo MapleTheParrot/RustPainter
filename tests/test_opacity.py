@@ -5,6 +5,7 @@ import pytest
 from PIL import Image
 
 from app.input_controller import MockInputController
+from app.brush_calibration import format_brush_size
 from app.models import ColorGroup, PaintPlan, ScreenRect, Stroke
 from app.native_plan import nativize_with_origins
 from app.painter import Painter, PainterSettings
@@ -23,7 +24,7 @@ def plan():
     return PaintPlan(4, 2, (ColorGroup((200, 30, 30), (Stroke(0, 0, 3, 0), Stroke(0, 1, 2, 1)), 7),))
 
 
-def painter_job(opacity=40):
+def painter_job(opacity=0.4):
     profile = CalibrationProfile.new(
         "Opacity", canvas=ScreenRect(100, 100, 400, 200),
         hex_color_box=ScreenRect(600, 100, 60, 20),
@@ -50,8 +51,8 @@ def test_alpha_survives_loading_cropping_and_moving(tmp_path):
     path = tmp_path / "texture.png"
     Image.fromarray(rgba).save(path)
     export = load_export(path)
-    assert export.coverage(40).sum() == 6
-    assert export.coverage(100).sum() == 2
+    assert export.coverage(0.4).sum() == 6
+    assert export.coverage(1).sum() == 2
     kept = watcher.collect(sleep=lambda _: None, keep_copy_in=tmp_path / "run")
     np.testing.assert_array_equal(kept.alpha_values, rgba[:, :, 3])
     np.testing.assert_array_equal(kept.window(1, 0, 2, 2).alpha_values, rgba[:, 1:3, 3])
@@ -127,17 +128,26 @@ def test_single_coat_removes_underpainting_and_keeps_resume_origins():
 
 def test_opacity_is_part_of_session_identity_and_not_retunable():
     solid = plan_fingerprint(plan())
-    translucent = plan_fingerprint(plan(), brush_opacity=40)
-    assert solid != translucent != plan_fingerprint(plan(), brush_opacity=60)
-    record = record_for_job(plan(), settings={"painting": {"brush_opacity": 40}})
+    translucent = plan_fingerprint(plan(), brush_opacity=0.4)
+    assert solid != translucent != plan_fingerprint(plan(), brush_opacity=0.6)
+    record = record_for_job(plan(), settings={"painting": {"brush_opacity": 0.4}})
     assert record.fingerprint == translucent
-    assert PainterSettings(brush_opacity=40).retuned(PainterSettings()).brush_opacity == 40
+    assert PainterSettings(brush_opacity=0.4).retuned(PainterSettings()).brush_opacity == 0.4
 
 
-@pytest.mark.parametrize("value", [0, 101, -1, True, float("nan"), float("inf"), "50"])
+@pytest.mark.parametrize("value", [1.01, -0.01, True, float("nan"), float("inf"), "0.5"])
 def test_invalid_opacity_is_rejected(value):
     with pytest.raises(ValueError, match="brush_opacity"):
         PainterSettings(brush_opacity=value)
+
+
+@pytest.mark.parametrize("value", [0, 0.4, 1])
+def test_opacity_accepts_rust_fraction_range(value):
+    assert PainterSettings(brush_opacity=value).brush_opacity == value
+
+
+def test_zero_opacity_is_formatted_as_zero_for_rust_input():
+    assert format_brush_size(0) == "0"
 
 
 def test_opacity_probe_is_cleared_and_applies_requested_value(monkeypatch):
@@ -149,7 +159,7 @@ def test_opacity_probe_is_cleared_and_applies_requested_value(monkeypatch):
     exports = iter((exported(np.zeros((2, 4))), exported([[0, 0, 0, 0], [0, 100, 0, 0]]), exported(np.zeros((2, 4)))))
     monkeypatch.setattr(painter, "_export_sign", lambda *a, **kw: next(exports))
     painter._probe_opacity(job)
-    assert values == [(job.target.opacity_box, 40)]
+    assert values == [(job.target.opacity_box, 0.4)]
 
 
 def test_opacity_calibration_is_saved_with_profile():
@@ -166,11 +176,11 @@ def test_opacity_is_reapplied_after_pause_before_next_stroke(monkeypatch):
         monkeypatch.setattr(painter, name, lambda *a, **kw: None)
     monkeypatch.setattr(painter, "_write_brush_size", lambda box, value, *a: values.append(value))
     def stroke(*args, **kwargs):
-        assert values[-1] == 40
+        assert values[-1] == 0.4
         painter._pause_generation += 1
     monkeypatch.setattr(painter, "_execute_stroke", stroke)
     painter._execute_plan(job)
-    assert values == [40, 40]
+    assert values == [0.4, 0.4]
 
 
 def test_resumed_job_never_probes_or_clears_opacity(monkeypatch):
@@ -184,10 +194,10 @@ def test_opacity_settings_persist_and_old_settings_default_to_solid(tmp_path):
     from app.settings import SettingsStore
     store = SettingsStore(tmp_path / "settings.json")
     settings = store.load()
-    assert settings["painting"]["brush_opacity"] == 100
-    settings["painting"]["brush_opacity"] = 37.5
+    assert settings["painting"]["brush_opacity"] == 1
+    settings["painting"]["brush_opacity"] = 0.375
     store.save(settings)
-    assert PainterSettings.from_mapping(store.load()).brush_opacity == 37.5
+    assert PainterSettings.from_mapping(store.load()).brush_opacity == 0.375
 
 
 def test_fully_resumed_job_keeps_opacity_without_startup_probe(monkeypatch):
@@ -203,4 +213,4 @@ def test_fully_resumed_job_keeps_opacity_without_startup_probe(monkeypatch):
     monkeypatch.setattr(painter, "_probe_opacity", lambda *a: pytest.fail("Never probe resumed artwork"))
     painter._run_job()
     assert painter.state is PainterState.COMPLETED
-    assert values == [40]
+    assert values == [0.4]
