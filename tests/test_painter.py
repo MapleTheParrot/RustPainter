@@ -9,7 +9,6 @@ import pytest
 from PIL import Image, ImageDraw
 
 import app.painter as painter_module
-from app.color_calibration import ColorCorrectionModel
 from app.input_controller import DryRunInputController, MockInputController
 from app.models import ColorGroup, PaintPlan, ScreenRect, Stroke
 from app.paint_timing import (
@@ -327,35 +326,6 @@ def test_multi_size_plan_requires_brush_sizing_calibration() -> None:
     painter = Painter(controller)
     with pytest.raises(ValueError, match="brush sizes"):
         painter.configure(plan, _profile(), _settings())
-
-
-def test_profile_color_correction_changes_the_typed_color() -> None:
-    controller = MockInputController()
-    profile = _profile()
-    model = ColorCorrectionModel(
-        forward_matrix=(
-            (0.5, 0.0, 0.0, 0.0),
-            (0.0, 0.5, 0.0, 0.0),
-            (0.0, 0.0, 0.5, 0.0),
-        ),
-        fit_rmse=0.0,
-        sample_count=32,
-        captured_at="2026-08-17T00:00:00+00:00",
-    )
-    profile.metadata["color_correction"] = model.to_dict()
-    plan = PaintPlan(
-        1,
-        1,
-        (ColorGroup((128, 128, 128), (Stroke(0, 0, 0, 0),), 1),),
-    )
-    painter = Painter(controller)
-
-    assert painter.start(plan, profile, _settings())
-    assert painter.wait(_t(2.0))
-
-    # The measured material halves brightness, so a desired mid-gray has to be
-    # asked for as white.
-    assert "FFFFFF" in _typed_keys(controller)
 
 
 def test_pause_holds_progress_then_resume_completes() -> None:

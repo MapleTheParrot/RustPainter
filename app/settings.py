@@ -212,7 +212,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "ui_guard_enabled": True,
     },
     "execution": {
-        "dry_run": False,
         "debug_mouse_logging": False,
     },
     "ui": {
@@ -647,7 +646,7 @@ def _validate(settings: Mapping[str, Any]) -> None:
             raise SettingsError(f"safety.{key} must be positive")
 
     assert isinstance(execution, Mapping)
-    for key in ("dry_run", "debug_mouse_logging"):
+    for key in ("debug_mouse_logging",):
         if not isinstance(execution.get(key), bool):
             raise SettingsError(f"execution.{key} must be true or false")
 

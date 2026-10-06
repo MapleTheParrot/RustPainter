@@ -78,7 +78,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.color_calibration import ColorCorrectionModel
 from app.image_processing import (
     calculate_fit_size,
     crop_centering,
@@ -538,40 +537,9 @@ def _rgb(color: QColor) -> tuple[int, int, int]:
     return (color.red(), color.green(), color.blue())
 
 
-def _predicted_sign_colors(
-    rgb: np.ndarray, mask: np.ndarray, correction: ColorCorrectionModel
-) -> np.ndarray:
-    """Render painted colors as the measured sign response will return them.
-
-    Painting sends ``correct(color)`` to the picker, so anything the material
-    can reach comes back unchanged and the preview is left alone.  What this
-    does surface is the colors that clip: outside the measured gamut the
-    inverse is unreachable, and the preview stops promising a color the sign
-    will never produce.
-    """
-
-    painted = rgb[mask]
-    if painted.size == 0:
-        return rgb
-    # At most a palette's worth of distinct colors, so the per-color model calls
-    # stay cheap however large the canvas is.
-    unique, inverse = np.unique(painted.reshape(-1, 3), axis=0, return_inverse=True)
-    predicted = np.array(
-        [
-            correction.predict(correction.correct(tuple(int(v) for v in color)))
-            for color in unique
-        ],
-        dtype=np.uint8,
-    )
-    result = rgb.copy()
-    result[mask] = predicted[inverse.reshape(-1)]
-    return result
-
-
 def _compose_checker_backdrop(
     source: np.ndarray,
     mask: np.ndarray,
-    correction: ColorCorrectionModel | None = None,
 ) -> Image.Image:
     """Put painted pixels over the unpainted-checker, without Qt objects."""
 
@@ -584,22 +552,18 @@ def _compose_checker_backdrop(
     checker = np.empty((height, width, 3), dtype=np.uint8)
     checker[:] = (38, 40, 37)
     checker[dark_tiles] = (58, 61, 56)
-    if correction is not None:
-        source = _predicted_sign_colors(source, mask, correction)
     checker[mask] = source[mask]
     return Image.fromarray(checker, mode="RGB")
 
 
 def _build_simulation_image(
-    processed: ProcessedImage, correction: ColorCorrectionModel | None = None,
-    opacity: float = 1.0,
+    processed: ProcessedImage, opacity: float = 1.0,
 ) -> Image.Image:
     """Build the checker-backed preview of the plan's logical target."""
 
     solid = _compose_checker_backdrop(
         np.asarray(processed.image.convert("RGB"), dtype=np.uint8),
         np.asarray(processed.paint_mask, dtype=np.bool_),
-        correction,
     )
     if opacity == 1:
         return solid
@@ -613,7 +577,6 @@ def _build_simulation_image(
 def _build_plan_prefix_image(
     plan: PaintPlan,
     stroke_count: int,
-    correction: ColorCorrectionModel | None = None,
 ) -> Image.Image:
     """Replay the plan through one stroke, over an untouched-sign checker.
 
@@ -632,8 +595,6 @@ def _build_plan_prefix_image(
         dtype=np.uint8,
     )
     partial = paint_plan_prefix(backdrop, plan, stroke_count)
-    if correction is not None:
-        partial = _predicted_sign_colors(partial, labels > 0, correction)
     return Image.fromarray(partial, mode="RGB")
 
 
@@ -726,7 +687,6 @@ class _ImageWorker(QRunnable):
         options: ImageProcessOptions,
         overpaint_gap: int | None = 0,
         text_overlays: tuple[_TextOverlayOptions, ...] = (),
-        color_correction: ColorCorrectionModel | None = None,
         paint_mode: str = PaintMode.EXACT.value,
         capabilities: BrushCapabilities | None = None,
         brush_opacity: float = 1.0,
@@ -737,7 +697,6 @@ class _ImageWorker(QRunnable):
         self.options = options
         self.overpaint_gap = overpaint_gap
         self.text_overlays = text_overlays
-        self.color_correction = color_correction
         self.paint_mode = paint_mode
         self.capabilities = capabilities
         self.brush_opacity = brush_opacity
@@ -755,9 +714,7 @@ class _ImageWorker(QRunnable):
             # grouping them into strokes. Let the GUI show this honest draft
             # while the worker continues building the plan; Exact mode uses it
             # unchanged as its final Rust preview.
-            draft_simulation = _build_simulation_image(
-                processed, self.color_correction, self.brush_opacity
-            )
+            draft_simulation = _build_simulation_image(processed, self.brush_opacity)
             self.signals.preview_ready.emit(
                 _ProcessPreview(self.serial, draft_simulation)
             )
@@ -807,7 +764,7 @@ class _ImageWorker(QRunnable):
             simulation = (
                 draft_simulation
                 if simulation_processed is draft_processed
-                else _build_simulation_image(simulation_processed, self.color_correction, self.brush_opacity)
+                else _build_simulation_image(simulation_processed, self.brush_opacity)
             )
             self.signals.completed.emit(
                 _ProcessResult(
@@ -1308,14 +1265,11 @@ class MainWindow(QMainWindow):
         self._first_run_tutorial_pending = False
         self._tutorial_dialog: GettingStartedDialog | None = None
         self._current_profile: Any = None
-        self._preview_correction: Any = None
         self._painter: Any = None
         self._paint_generation = 0
         self._pending_paint: _PendingPaint | None = None
         self._pending_start_cancelled = False
         self._calibration_started_elapsed: float | None = None
-        self._color_chart_profile_id: str | None = None
-        self._color_chart_path: Path | None = None
         self._hotkeys: Any = None
         self._hotkeys_ready = False
         self._last_hotkey_bindings: tuple[str, str, str] | None = None
@@ -1677,6 +1631,13 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
         layout.addWidget(note)
 
+        self.advanced_paint_button = QPushButton()
+        self.advanced_paint_panel = QFrame()
+        self.advanced_paint_panel.setObjectName("detailsPanel")
+        fine_tuning_layout = QVBoxLayout(self.advanced_paint_panel)
+        fine_tuning_layout.setContentsMargins(10, 10, 10, 10)
+        fine_tuning_layout.setSpacing(10)
+
         speed_group = QGroupBox("Speed preset")
         speed_form = QFormLayout(speed_group)
         self.speed_preset_combo = NoWheelComboBox()
@@ -1699,7 +1660,7 @@ class MainWindow(QMainWindow):
         speed_note.setWordWrap(True)
         speed_note.setObjectName("muted")
         speed_form.addRow("", speed_note)
-        layout.addWidget(speed_group)
+        fine_tuning_layout.addWidget(speed_group)
 
         advanced = QGroupBox("Advanced timing")
         advanced_layout = QFormLayout(advanced)
@@ -1767,7 +1728,7 @@ class MainWindow(QMainWindow):
         advanced_layout.addRow("", self.line_tool_check)
         advanced_layout.addRow("", self.press_hold_check)
         advanced_layout.addRow("", self.dab_size_check)
-        layout.addWidget(advanced)
+        fine_tuning_layout.addWidget(advanced)
 
         touch_up = QGroupBox("Touch-up")
         touch_up_form = QFormLayout(touch_up)
@@ -1808,7 +1769,16 @@ class MainWindow(QMainWindow):
         touch_up_note.setWordWrap(True)
         touch_up_note.setObjectName("muted")
         touch_up_form.addRow("", touch_up_note)
-        layout.addWidget(touch_up)
+        fine_tuning_layout.addWidget(touch_up)
+
+        layout.addWidget(self.advanced_paint_button)
+        layout.addWidget(self.advanced_paint_panel)
+        self._wire_disclosure(
+            self.advanced_paint_button,
+            self.advanced_paint_panel,
+            "Advanced painting settings",
+            expanded=False,
+        )
 
         layout.addStretch(1)
         return content
@@ -3443,9 +3413,7 @@ class MainWindow(QMainWindow):
                 return
             self.paint_preview.set_source(
                 self._pil_to_pixmap(
-                    _build_plan_prefix_image(
-                        plan, count, self._color_correction_model()
-                    )
+                    _build_plan_prefix_image(plan, count)
                 )
             )
         except Exception:
@@ -3849,7 +3817,6 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._wrap_scroll(self._build_paint_settings(), 0), "Painting")
         tabs.addTab(self._wrap_scroll(self._build_game_settings(), 0), "Rust")
         tabs.addTab(self._wrap_scroll(self._build_safety_settings(), 0), "Safety")
-        tabs.addTab(self._wrap_scroll(self._build_color_settings(), 0), "Color")
         tabs.addTab(self._build_diagnostics_settings(), "Diagnostics")
         layout.addWidget(tabs, 1)
         return content
@@ -3983,41 +3950,6 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return content
 
-    def _build_color_settings(self) -> QWidget:
-        content = QWidget()
-        color_accuracy_layout = QVBoxLayout(content)
-        color_accuracy_layout.setContentsMargins(18, 18, 18, 18)
-        color_accuracy_layout.setSpacing(10)
-        title = QLabel("Color correction")
-        title.setObjectName("pageTitle")
-        note = QLabel("Optional compensation for Rust's sign material and lighting.")
-        note.setObjectName("muted")
-        color_accuracy_layout.addWidget(title)
-        color_accuracy_layout.addWidget(note)
-
-        color_group = QGroupBox("Profile measurement")
-        color_group_layout = QVBoxLayout(color_group)
-        self.color_correction_status = QLabel("Not measured")
-        self.color_correction_status.setObjectName("muted")
-        self.color_correction_status.setWordWrap(True)
-        self.prepare_color_chart_button = QPushButton("Prepare Calibration Chart")
-        self.measure_color_chart_button = QPushButton("Measure Painted Chart")
-        self.clear_color_correction_button = QPushButton("Clear Color Correction")
-        color_group_layout.addWidget(self.color_correction_status)
-        color_group_layout.addWidget(self.prepare_color_chart_button)
-        color_group_layout.addWidget(self.measure_color_chart_button)
-        color_group_layout.addWidget(self.clear_color_correction_button)
-        picker_note = QLabel(
-            "Picker layout is fixed for the current Rust UI: hue runs bottom → "
-            "top, saturation left → right, brightness top → bottom."
-        )
-        picker_note.setWordWrap(True)
-        picker_note.setObjectName("muted")
-        color_group_layout.addWidget(picker_note)
-        color_accuracy_layout.addWidget(color_group)
-        color_accuracy_layout.addStretch(1)
-        return content
-
     def _build_diagnostics_settings(self) -> QWidget:
         content = QWidget()
         layout = QVBoxLayout(content)
@@ -4030,21 +3962,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
         layout.addWidget(note)
 
-        simulation_group = QGroupBox("Plan simulation")
-        simulation_layout = QVBoxLayout(simulation_group)
+        # Kept as a private test hook for automated GUI coverage. It is not a
+        # product setting and is never presented or persisted.
         self.dry_run_check = QCheckBox("Run without mouse input")
         self.dry_run_check.setChecked(False)
-        self.dry_run_check.setToolTip(
-            "Diagnostic mode that evaluates the paint plan without controlling Rust."
-        )
-        simulation_note = QLabel(
-            "Useful for timing or troubleshooting a plan. Leave this off for normal painting."
-        )
-        simulation_note.setWordWrap(True)
-        simulation_note.setObjectName("muted")
-        simulation_layout.addWidget(self.dry_run_check)
-        simulation_layout.addWidget(simulation_note)
-        layout.addWidget(simulation_group)
 
         debug_group = QGroupBox("Test actions")
         debug_layout = QGridLayout(debug_group)
@@ -4294,10 +4215,6 @@ class MainWindow(QMainWindow):
         self._schedule_processing()
 
     def _current_paint_mode(self) -> str:
-        # A calibration chart measures the raw material response, so it is
-        # always planned exactly, whatever the user's normal mode is.
-        if self._painting_calibration_chart():
-            return PaintMode.EXACT.value
         return str(self.paint_mode_combo.currentData() or PaintMode.BALANCED.value)
 
     def _brush_capabilities(self) -> BrushCapabilities:
@@ -5983,7 +5900,6 @@ class MainWindow(QMainWindow):
             _hashable(self._processing_options()),
             self._current_overpaint_gap(),
             self._text_overlay_options(),
-            _hashable(self._color_correction_model()),
             self._current_paint_mode(),
             _hashable(self._brush_capabilities()),
         )
@@ -6137,13 +6053,10 @@ class MainWindow(QMainWindow):
         processed = self._processed
         if processed is None:
             return None
-        correction = self._color_correction_model()
         if not transparent:
-            return _build_simulation_image(processed, correction, self.brush_opacity_spin.value())
+            return _build_simulation_image(processed, self.brush_opacity_spin.value())
         mask = np.asarray(processed.paint_mask, dtype=np.bool_)
         rgb = np.asarray(processed.image.convert("RGB"), dtype=np.uint8)
-        if correction is not None:
-            rgb = _predicted_sign_colors(rgb, mask, correction)
         alpha = np.where(mask, round(255 * self.brush_opacity_spin.value()), 0).astype(np.uint8)
         return Image.fromarray(np.dstack((rgb, alpha)), mode="RGBA")
 
@@ -6217,36 +6130,6 @@ class MainWindow(QMainWindow):
     def _text_overlay_options(self) -> tuple[_TextOverlayOptions, ...]:
         return tuple(self._text_layers)
 
-    def _painting_calibration_chart(self, profile: Any = None) -> bool:
-        """Whether the loaded image is the chart prepared for ``profile``.
-
-        The chart exists to measure the raw Rust material response, so it is
-        both painted and previewed with any earlier correction out of the way.
-        """
-
-        target = self._current_profile if profile is None else profile
-        return bool(
-            isinstance(target, Profile)
-            and self._color_chart_profile_id == target.id
-            and self._color_chart_path is not None
-            and self._image_path == self._color_chart_path
-        )
-
-    def _color_correction_model(self) -> ColorCorrectionModel | None:
-        """The active profile's measured sign response, when it is usable."""
-
-        if self._painting_calibration_chart():
-            return None
-        profile = self._current_profile
-        stored = profile.metadata.get("color_correction") if profile else None
-        if not isinstance(stored, Mapping):
-            return None
-        try:
-            return ColorCorrectionModel.from_dict(stored)
-        except (TypeError, ValueError):
-            LOGGER.warning("Ignoring an unreadable stored color correction")
-            return None
-
     @Slot()
     def _start_processing(self) -> None:
         if self._original_image is None:
@@ -6283,7 +6166,6 @@ class MainWindow(QMainWindow):
             self._processing_options(),
             self._current_overpaint_gap(),
             self._text_overlay_options(),
-            self._color_correction_model(),
             self._current_paint_mode(),
             self._brush_capabilities(),
             self.brush_opacity_spin.value(),
@@ -6787,9 +6669,6 @@ class MainWindow(QMainWindow):
         self.anti_afk_check.toggled.connect(
             lambda _checked: self._refresh_profile_ui()
         )
-        self.prepare_color_chart_button.clicked.connect(self._prepare_color_chart)
-        self.measure_color_chart_button.clicked.connect(self._measure_color_chart)
-        self.clear_color_correction_button.clicked.connect(self._clear_color_correction)
         self.start_button.clicked.connect(self._start_or_resume)
         self.abort_button.clicked.connect(self._abort_painting)
         self.capture_reference_button.clicked.connect(self._capture_reference)
@@ -7224,7 +7103,8 @@ class MainWindow(QMainWindow):
             self.anti_afk_interval_spin.setValue(
                 int(safety.get("anti_afk_interval_minutes", 30))
             )
-            self.dry_run_check.setChecked(bool(execution.get("dry_run", False)))
+            # Dry-run execution is no longer a user-facing or persisted mode.
+            self.dry_run_check.setChecked(False)
             self.start_hotkey_combo.setCurrentText(
                 str(hotkeys.get("start_resume", "CTRL+ALT+S"))
             )
@@ -7360,8 +7240,9 @@ class MainWindow(QMainWindow):
         )
         current.pop("game", None)
         current["execution"] = {
-            **current.get("execution", {}),
-            "dry_run": self.dry_run_check.isChecked(),
+            key: value
+            for key, value in current.get("execution", {}).items()
+            if key != "dry_run"
         }
         current["ui"] = {
             **current.get("ui", {}),
@@ -7519,35 +7400,6 @@ class MainWindow(QMainWindow):
         if quality_preset_moved or self.quality_combo.currentText() == MAX_QUALITY_PRESET:
             self._update_quality_dimensions()
         self._refresh_resolution_cap_notice()
-        correction = (
-            profile.metadata.get("color_correction")
-            if profile and isinstance(profile.metadata, dict)
-            else None
-        )
-        # The preview renders artwork through this model, so a measured, cleared,
-        # or switched-to correction has to rebuild it.
-        if correction != self._preview_correction:
-            self._preview_correction = deepcopy(correction)
-            self._schedule_processing()
-        if isinstance(correction, dict):
-            try:
-                error = float(correction.get("fitRmse", 0.0)) * 255.0
-                if not math.isfinite(error) or error < 0:
-                    raise ValueError
-                self.color_correction_status.setText(
-                    f"Measured for this profile • fit error {error:.1f} RGB levels"
-                )
-            except (TypeError, ValueError):
-                self.color_correction_status.setText(
-                    "Stored correction is invalid • clear it and measure again"
-                )
-        elif self._painting_calibration_chart(profile):
-            self.color_correction_status.setText(
-                "Chart prepared • paint it, then click Measure Painted Chart"
-            )
-        else:
-            self.color_correction_status.setText("Not measured")
-        self.clear_color_correction_button.setEnabled(isinstance(correction, dict))
         if profile and profile.canvas:
             rect = profile.canvas
             self.canvas_geometry_label.setText(
@@ -7666,7 +7518,6 @@ class MainWindow(QMainWindow):
                 candidate.display = source.display
                 if isinstance(source.metadata, dict):
                     for key in (
-                        "color_correction",
                         "brush_size_model",
                         "texel_grid",
                         "calibration_performance",
@@ -8483,189 +8334,6 @@ class MainWindow(QMainWindow):
         )
         return answer == QMessageBox.StandardButton.Yes
 
-    @Slot()
-    def _prepare_color_chart(self) -> None:
-        if self._painter_is_active() or self._debug_running or self._countdown_callback_running:
-            QMessageBox.warning(
-                self,
-                "Operation is active",
-                "Finish or stop the current operation before preparing a color chart.",
-            )
-            return
-        profile = self._current_profile
-        if profile is None or not profile.is_ready:
-            QMessageBox.information(
-                self,
-                "Calibration required",
-                "Calibrate the canvas, color box, and hue bar before measuring sign colors.",
-            )
-            return
-        answer = QMessageBox.warning(
-            self,
-            "Paint a disposable calibration chart",
-            "This prepares a 32-color chart that must be painted across a blank/reset "
-            "sign. It replaces the currently loaded image and will consume paint on "
-            "that test sign.\n\nAfter it finishes, leave the Rust painting UI unchanged "
-            "and click Measure Painted Chart. Continue?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            from app.color_calibration import build_calibration_chart
-
-            directory = self._local_data_directory() / "color-calibration"
-            directory.mkdir(parents=True, exist_ok=True)
-            path = directory / f"{profile.id}-chart.png"
-            build_calibration_chart().save(path, format="PNG")
-            self._color_chart_profile_id = profile.id
-            self._color_chart_path = path
-            self._set_combo_data(self.scale_mode_combo, ScaleMode.STRETCH.value)
-            self.quality_combo.setCurrentText("Very Fast")
-            self.color_count_combo.setCurrentText("32")
-            self.dither_check.setChecked(False)
-            self._set_combo_data(self.sharpen_combo, SharpenMode.OFF.value)
-            # The Optimization combo is deliberately left alone: while the
-            # chart is the loaded image, _current_paint_mode() forces Exact,
-            # and the user's saved mode survives for their next artwork.
-            self.load_image(path)
-            self.color_correction_status.setText(
-                "Chart loading • paint it, then click Measure Painted Chart"
-            )
-            LOGGER.info("Prepared color calibration chart for %s", profile.name)
-            self.statusBar().showMessage(
-                "Calibration chart prepared. Paint it on a blank sign, then measure it.",
-                10000,
-            )
-        except Exception as exc:
-            LOGGER.exception("Could not prepare color calibration chart")
-            QMessageBox.critical(self, "Could not prepare chart", str(exc))
-
-    @Slot()
-    def _measure_color_chart(self) -> None:
-        profile = self._current_profile
-        if (
-            profile is None
-            or self._color_chart_profile_id != profile.id
-            or self._color_chart_path is None
-            or self._image_path != self._color_chart_path
-            or self._processed is None
-        ):
-            QMessageBox.information(
-                self,
-                "Prepare the chart first",
-                "Prepare and completely paint the calibration chart for this profile "
-                "before measuring it.",
-            )
-            return
-        if self._painter_is_active() or self._debug_running:
-            QMessageBox.warning(
-                self,
-                "Painting is still active",
-                "Wait for the chart painting to complete before measuring it.",
-            )
-            return
-        try:
-            self._validate_profile_on_virtual_screen(profile, apply_brush_size=False)
-        except ValueError as exc:
-            QMessageBox.critical(self, "Canvas calibration is invalid", str(exc))
-            return
-        QMessageBox.information(
-            self,
-            "Measure painted chart",
-            "Focus Rust and show the completed painted chart. Do not move the window. "
-            "The calibrated sign canvas will be captured after the countdown.",
-        )
-        self._pending_start_cancelled = False
-        self._launch_countdown(
-            3,
-            self._do_measure_color_chart,
-            hint=f"{self.abort_hotkey_combo.currentText()} cancels",
-        )
-
-    def _do_measure_color_chart(self) -> None:
-        if self._pending_start_cancelled or self._closing:
-            return
-        profile = self._current_profile
-        processed = self._processed
-        if (
-            profile is None
-            or profile.canvas is None
-            or processed is None
-            or self._color_chart_profile_id != profile.id
-        ):
-            return
-        try:
-            from app.color_calibration import fit_color_correction, sample_painted_chart
-            from app.screen import capture_region, foreground_window_matches
-
-            if self.focus_guard_check.isChecked() and not foreground_window_matches(
-                title_contains=self.expected_window_edit.text().strip() or None,
-                executable=self.expected_process_edit.text().strip() or None,
-            ):
-                raise RuntimeError(
-                    "The expected Rust window is not foreground. No chart was captured."
-                )
-
-            capture = capture_region(profile.canvas)
-            commanded, observed = sample_painted_chart(capture, processed.image)
-            model = fit_color_correction(commanded, observed)
-            command_array = np.asarray(commanded, dtype=np.float64) / 255.0
-            observed_array = np.asarray(observed, dtype=np.float64) / 255.0
-            uncorrected_error = float(
-                np.sqrt(np.mean((command_array - observed_array) ** 2))
-            )
-            document = model.to_dict()
-            document["uncorrectedRmse"] = uncorrected_error
-            candidate = Profile.from_dict(profile.to_dict())
-            candidate.metadata["color_correction"] = document
-            self._current_profile = self._profile_store.save(candidate)
-            capture_path = (
-                self._local_data_directory()
-                / "color-calibration"
-                / f"{profile.id}-painted.png"
-            )
-            capture.save(capture_path, format="PNG")
-            LOGGER.info(
-                "Measured color correction for %s: raw %.1f, fit %.1f RGB levels",
-                profile.name,
-                uncorrected_error * 255.0,
-                model.fit_rmse * 255.0,
-            )
-            self._refresh_profile_ui()
-            QMessageBox.information(
-                self,
-                "Color correction saved",
-                f"Measured {model.sample_count} swatches. Raw material difference: "
-                f"{uncorrected_error * 255.0:.1f} RGB levels; model fit error: "
-                f"{model.fit_rmse * 255.0:.1f}.\n\nReset or use a fresh sign, reload "
-                "your artwork, and the correction will be applied automatically.",
-            )
-        except Exception as exc:
-            LOGGER.exception("Could not measure painted color chart")
-            QMessageBox.critical(
-                self,
-                "Color measurement failed",
-                f"{exc}\n\nConfirm the chart finished painting and the entire calibrated "
-                "canvas is visible.",
-            )
-
-    @Slot()
-    def _clear_color_correction(self) -> None:
-        profile = self._current_profile
-        if profile is None or "color_correction" not in profile.metadata:
-            return
-        try:
-            candidate = Profile.from_dict(profile.to_dict())
-            candidate.metadata.pop("color_correction", None)
-            self._current_profile = self._profile_store.save(candidate)
-            self._refresh_profile_ui()
-            self.statusBar().showMessage("Color correction cleared", 5000)
-        except Exception as exc:
-            LOGGER.exception("Could not clear color correction")
-            QMessageBox.warning(self, "Could not clear correction", str(exc))
-
     def _refresh_brush_model_status(self) -> None:
         """Say what automatic sizing will do on the next run, or what it needs."""
 
@@ -9304,9 +8972,6 @@ class MainWindow(QMainWindow):
             self.toggle_boxes_hotkey_combo,
             self.brush_shape_combo,
             self.capture_reference_button,
-            self.prepare_color_chart_button,
-            self.measure_color_chart_button,
-            self.clear_color_correction_button,
             self.resume_panel,
             *self.debug_buttons.values(),
         )
@@ -9351,13 +9016,6 @@ class MainWindow(QMainWindow):
             has_profile = self._current_profile is not None
             self.rename_profile_button.setEnabled(has_profile)
             self.delete_profile_button.setEnabled(has_profile)
-            self.clear_color_correction_button.setEnabled(
-                bool(
-                    self._current_profile
-                    and isinstance(self._current_profile.metadata, dict)
-                    and "color_correction" in self._current_profile.metadata
-                )
-            )
 
     def _launch_countdown(
         self,
@@ -9502,9 +9160,7 @@ class MainWindow(QMainWindow):
                 if isinstance(target_profile, Profile)
                 else target_profile
             )
-            if self._painting_calibration_chart(profile_snapshot):
-                # Calibration charts measure the raw Rust material response;
-                # never feed an earlier correction back into its own chart.
+            if isinstance(profile_snapshot, Profile):
                 profile_snapshot.metadata.pop("color_correction", None)
             self._pending_paint = _PendingPaint(
                 plan=self._plan,

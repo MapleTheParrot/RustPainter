@@ -22,7 +22,12 @@ from PySide6.QtGui import (
     QMouseEvent,
     QShortcut,
 )
-from PySide6.QtWidgets import QColorDialog, QGraphicsSceneMouseEvent, QMessageBox
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QColorDialog,
+    QGraphicsSceneMouseEvent,
+    QMessageBox,
+)
 
 import app.gui.main_window as main_window_module
 from app.gui.main_window import (
@@ -33,7 +38,6 @@ from app.gui.main_window import (
     _TextOverlayOptions,
     _build_plan_prefix_image,
 )
-from app.color_calibration import ColorCorrectionModel
 from app.gui.widgets import ColorButton, CountdownDialog
 from app.gui.tutorial import TUTORIAL_STEPS, TUTORIAL_VERSION
 from app.setup_detection import DetectedRegion, SetupDetection
@@ -1315,11 +1319,17 @@ def test_existing_install_does_not_interrupt_with_tutorial(
 def test_new_user_presets_drive_expert_controls(
     window: MainWindow,
 ) -> None:
-    """Presets drive the detailed controls without hiding them."""
+    """Presets drive detailed controls kept behind progressive disclosure."""
 
     assert window.experience_combo.currentText() == "Best quality"
     assert window.speed_preset_combo.currentText() == "Turbo"
     assert not window.timelapse_check.isChecked()
+    assert window.advanced_paint_panel.isHidden()
+    assert all(
+        window.settings_tabs.tabText(index) != "Color"
+        for index in range(window.settings_tabs.count())
+    )
+    assert window.dry_run_check not in window.findChildren(QCheckBox)
     assert not window.customize_image_panel.isHidden()
     assert not window.optional_setup_panel.isHidden()
     assert not window.required_setup_panel.isHidden()
@@ -2034,56 +2044,6 @@ def test_processing_and_preview_generation_run_off_the_gui_thread(
     assert simulation_threads and all(value != gui_thread for value in simulation_threads)
 
 
-def test_preview_renders_artwork_through_the_measured_sign_response() -> None:
-    # A sign measured at 60% brightness: a mid gray survives the correction
-    # round trip untouched, but white is out of reach, and the preview has to
-    # show the color the material will really produce rather than promise one.
-    model = ColorCorrectionModel(
-        forward_matrix=(
-            (0.6, 0.0, 0.0, 0.0),
-            (0.0, 0.6, 0.0, 0.0),
-            (0.0, 0.0, 0.6, 0.0),
-        ),
-        fit_rmse=0.01,
-        sample_count=32,
-        captured_at="2026-01-01T00:00:00+00:00",
-    )
-    image = Image.new("RGBA", (2, 1))
-    image.putdata([(120, 120, 120, 255), (255, 255, 255, 255)])
-    processed = ProcessedImage(image, np.ones((1, 2), dtype=bool), 2)
-
-    plain = main_window_module._build_simulation_image(processed)
-    corrected = main_window_module._build_simulation_image(processed, model)
-
-    assert plain.getpixel((0, 0)) == (120, 120, 120)
-    assert plain.getpixel((1, 0)) == (255, 255, 255)
-    assert corrected.getpixel((0, 0)) == (120, 120, 120)
-    assert corrected.getpixel((1, 0))[0] == pytest.approx(153, abs=2)
-
-
-def test_preview_ignores_the_correction_while_the_chart_is_loaded(
-    window: MainWindow, tmp_path: Path
-) -> None:
-    profile = window._current_profile
-    profile.metadata["color_correction"] = {
-        "forwardMatrix": [[0.6, 0, 0, 0], [0, 0.6, 0, 0], [0, 0, 0.6, 0]],
-        "fitRmse": 0.01,
-        "sampleCount": 32,
-        "capturedAt": "2026-01-01T00:00:00+00:00",
-    }
-    assert window._color_correction_model() is not None
-
-    # The chart measures the raw material response and must not be shown, or
-    # painted, through an earlier measurement of itself.
-    chart = tmp_path / "chart.png"
-    Image.new("RGB", (8, 4), (10, 20, 30)).save(chart)
-    window._color_chart_profile_id = profile.id
-    window._color_chart_path = chart
-    window._image_path = chart
-
-    assert window._color_correction_model() is None
-
-
 def test_custom_resolution_tracks_both_canvas_axes(window: MainWindow) -> None:
     assert window._current_profile is not None
     window._current_profile.canvas = ScreenRect(10, 20, 300, 100)
@@ -2127,93 +2087,6 @@ def test_mouse_wheel_cannot_change_setting_controls(window: MainWindow) -> None:
         )
         assert event.ignored
         assert after == before
-
-
-def test_prepare_color_chart_configures_raw_chart_job(
-    window: MainWindow, monkeypatch: pytest.MonkeyPatch, qtbot
-) -> None:
-    profile = window._current_profile
-    profile.canvas = ScreenRect(10, 10, 800, 400)
-    profile.hex_color_box = ScreenRect(820, 10, 120, 120)
-    profile.brush_size_box = ScreenRect(980, 10, 60, 24)
-    profile.circle_brush_button = ScreenRect(1050, 10, 24, 24)
-    profile.square_brush_button = ScreenRect(1080, 10, 24, 24)
-    profile.clear_button = ScreenRect(10, 430, 60, 24)
-    profile.save_button = ScreenRect(80, 430, 60, 24)
-    profile.download_button = ScreenRect(150, 430, 60, 24)
-    profile.metadata["color_correction"] = {
-        "schemaVersion": 1,
-        "forwardMatrix": [
-            [0.8, 0.0, 0.0, 0.0],
-            [0.0, 0.8, 0.0, 0.0],
-            [0.0, 0.0, 0.8, 0.0],
-        ],
-        "fitRmse": 0.01,
-        "sampleCount": 32,
-        "capturedAt": "now",
-    }
-    monkeypatch.setattr(
-        main_window_module.QMessageBox,
-        "warning",
-        lambda *_args, **_kwargs: main_window_module.QMessageBox.StandardButton.Yes,
-    )
-
-    window._prepare_color_chart()
-    qtbot.waitUntil(lambda: window._plan is not None, timeout=5000)
-
-    assert window._image_path == window._color_chart_path
-    assert window.scale_mode_combo.currentData() == ScaleMode.STRETCH.value
-    assert window.quality_combo.currentText() == "Very Fast"
-    assert window.color_count_combo.currentData() == 32
-    assert not window.dither_check.isChecked()
-
-    window.dry_run_check.setChecked(True)
-    window.countdown_spin.setValue(0)
-    window._start_or_resume()
-    assert window._pending_paint is not None
-    assert "color_correction" not in window._pending_paint.profile.metadata
-    window._countdown.reject()
-
-
-def test_measure_painted_chart_saves_profile_correction(
-    window: MainWindow, monkeypatch: pytest.MonkeyPatch, qtbot
-) -> None:
-    profile = window._current_profile
-    profile.canvas = ScreenRect(10, 10, 800, 400)
-    profile.hex_color_box = ScreenRect(820, 10, 120, 120)
-    profile.brush_size_box = ScreenRect(980, 10, 60, 24)
-    profile.circle_brush_button = ScreenRect(1050, 10, 24, 24)
-    profile.square_brush_button = ScreenRect(1080, 10, 24, 24)
-    profile.clear_button = ScreenRect(10, 430, 60, 24)
-    profile.save_button = ScreenRect(80, 430, 60, 24)
-    profile.download_button = ScreenRect(150, 430, 60, 24)
-    window.focus_guard_check.setChecked(False)
-    monkeypatch.setattr(
-        "app.screen.get_virtual_screen",
-        lambda: VirtualScreen(0, 0, 1200, 800),
-    )
-    monkeypatch.setattr(
-        main_window_module.QMessageBox,
-        "warning",
-        lambda *_args, **_kwargs: main_window_module.QMessageBox.StandardButton.Yes,
-    )
-    monkeypatch.setattr(main_window_module.QMessageBox, "information", lambda *_a, **_k: 0)
-    monkeypatch.setattr(main_window_module.QMessageBox, "critical", lambda *_a, **_k: 0)
-    window._prepare_color_chart()
-    qtbot.waitUntil(lambda: window._processed is not None, timeout=5000)
-
-    command = window._processed.image.resize((800, 400), Image.Resampling.NEAREST)
-    array = np.asarray(command.convert("RGB"), dtype=np.float64) / 255.0
-    rendered = np.clip(array * np.asarray((0.72, 0.78, 0.68)) + 0.05, 0.0, 1.0)
-    capture = Image.fromarray(np.rint(rendered * 255).astype(np.uint8), "RGB")
-    monkeypatch.setattr("app.screen.capture_region", lambda _rect: capture)
-
-    window._do_measure_color_chart()
-
-    correction = window._current_profile.metadata.get("color_correction")
-    assert isinstance(correction, dict)
-    assert correction["sampleCount"] == 32
-    assert correction["fitRmse"] < 0.02
 
 
 def test_transparent_background_choice_is_visible_and_persisted(

@@ -29,7 +29,6 @@ from .brush_calibration import (
     format_brush_size,
     measure_stroke_band,
 )
-from .color_calibration import ColorCorrectionModel
 from .coordinates import RectangleLike, clamp_to_rect, logical_stroke_to_screen, normalized_point
 from .cursor_map import (
     ANCHOR_LANES,
@@ -241,7 +240,6 @@ class PaintingTarget:
     clear_button: RectangleLike | None = None
     save_button: RectangleLike | None = None
     download_button: RectangleLike | None = None
-    color_correction: ColorCorrectionModel | None = None
     brush_size_model: BrushSizeModel | None = None
     # The texel grid an earlier job measured on this profile's sign.  A paint
     # job that measures its own grid ignores it; one that cannot - automatic
@@ -273,14 +271,6 @@ class PaintingTarget:
             raise ValueError("Profile needs canvas and hex color box calibration")
 
         metadata = getattr(profile, "metadata", {})
-        correction_value = (
-            metadata.get("color_correction") if isinstance(metadata, Mapping) else None
-        )
-        correction = (
-            ColorCorrectionModel.from_dict(correction_value)
-            if isinstance(correction_value, Mapping)
-            else None
-        )
         sizing_value = (
             metadata.get("brush_size_model") if isinstance(metadata, Mapping) else None
         )
@@ -346,7 +336,6 @@ class PaintingTarget:
             clear_button=getattr(profile, "clear_button", None),
             save_button=getattr(profile, "save_button", None),
             download_button=getattr(profile, "download_button", None),
-            color_correction=correction,
             brush_size_model=brush_size_model,
             texel_grid=texel_grid,
             bare_color=bare_color,
@@ -2680,7 +2669,7 @@ class Painter:
             self._write_brush_size(box, BRUSH_SIZE_MIN, settings, epoch)
             self._clear_canvas(job, quiet=True)
             epoch = self._pause_generation_value()
-            self._select_color(self._SWEEP_COLOR, target, settings, epoch, apply_correction=False)
+            self._select_color(self._SWEEP_COLOR, target, settings, epoch)
             targets = lattice_targets(grid.columns, grid.rows, *self._SWEEP_CHECK_LATTICE)
             hold = min(self._SWEEP_HOLD_SECONDS, self._MIN_PRESS_SECONDS)
             gap = min(self._SWEEP_GAP_SECONDS, self._STROKE_GAP_FLOOR_SECONDS)
@@ -3018,7 +3007,7 @@ class Painter:
             ]
             color = self._probe_color_against(before, along, skip=last_color)
             last_color = color
-            self._select_color(color, target, settings, epoch, apply_correction=False)
+            self._select_color(color, target, settings, epoch)
             self._screen_stroke(start, end, settings, epoch)
             after = self._capture_parked(canvas, park, epoch)
             try:
@@ -3301,7 +3290,7 @@ class Painter:
         def sweep(along_x: bool, lanes: int):
             self._clear_canvas(job, quiet=True)
             batch_epoch = self._pause_generation_value()
-            self._select_color(self._SWEEP_COLOR, target, settings, batch_epoch, apply_correction=False)
+            self._select_color(self._SWEEP_COLOR, target, settings, batch_epoch)
             # A few lanes more than the sweep uses each carry one anchor
             # press at the middle of the rectangle, which pins the lattice
             # the lanes only fix up to a stride (see attribute_sweep).  Three
@@ -3449,7 +3438,7 @@ class Painter:
         # Prove it: a lattice of dabs aimed through the map, read back exactly.
         self._clear_canvas(job, quiet=True)
         batch_epoch = self._pause_generation_value()
-        self._select_color(self._SWEEP_COLOR, target, settings, batch_epoch, apply_correction=False)
+        self._select_color(self._SWEEP_COLOR, target, settings, batch_epoch)
         blocked_columns = set(job.unreachable_columns)
         blocked_rows = set(job.unreachable_rows)
         targets = [
@@ -3834,9 +3823,7 @@ class Painter:
                 epoch = self._pause_generation_value()
                 if box is not None:
                     self._write_brush_size(box, BRUSH_SIZE_MIN, settings, epoch)
-                self._select_color(
-                    self._SWEEP_COLOR, target, settings, epoch, apply_correction=False
-                )
+                self._select_color(self._SWEEP_COLOR, target, settings, epoch)
                 for u, v in texels:
                     point = grid.aim_pixel(u, v)
                     self._screen_stroke(point, point, settings, epoch)
@@ -4069,7 +4056,7 @@ class Painter:
             epoch = self._pause_generation_value()
             if box is not None:
                 self._write_brush_size(box, BRUSH_SIZE_MIN, settings, epoch)
-            self._select_color(self._SWEEP_COLOR, target, settings, epoch, apply_correction=False)
+            self._select_color(self._SWEEP_COLOR, target, settings, epoch)
             for x, y in points:
                 point = (
                     min(max(int(x), canvas.left), canvas.left + canvas.width - 1),
@@ -4214,7 +4201,7 @@ class Painter:
                 epoch = self._pause_generation_value()
                 if target.brush_size_box is not None:
                     self._write_brush_size(target.brush_size_box, BRUSH_SIZE_MIN, settings, epoch)
-                self._select_color(self._SWEEP_COLOR, target, settings, epoch, apply_correction=False)
+                self._select_color(self._SWEEP_COLOR, target, settings, epoch)
                 # Spread over the whole sign and never twice on one texel,
                 # so every dot is a press whose loss the export can show.
                 span_u = max(1, grid.columns - 8)
@@ -4302,7 +4289,7 @@ class Painter:
                 skip=last_batch_color,
             )
             last_batch_color = color
-            self._select_color(color, target, settings, batch_epoch, apply_correction=False)
+            self._select_color(color, target, settings, batch_epoch)
             for x, y in plan.points:
                 # Round half-up, the same convention painting uses, so the
                 # cursor map is measured through the same rounding it will be
@@ -4597,7 +4584,7 @@ class Painter:
                 float(np.linalg.norm(under - np.array(color, dtype=np.float32)))
                 >= 2.0 * self._LINE_PROBE_DIFF_FLOOR
             )
-        self._select_color(color, target, settings, epoch, apply_correction=False)
+        self._select_color(color, target, settings, epoch)
         for u, v in texels:
             x, y = grid.cursor_point(u + 0.5, v + 0.5)
             point = (math.floor(x + 0.5), math.floor(y + 0.5))
@@ -4852,7 +4839,7 @@ class Painter:
                 cells.append((u, row))
             expected = [centre(u, r) for u, r in cells] + [centre(u + 1, r) for u, r in cells]
             color = self._probe_color_against(before, expected, skip=color_skip)
-            self._select_color(color, target, settings, epoch, apply_correction=False)
+            self._select_color(color, target, settings, epoch)
             for u, r in cells:
                 self._execute_stroke(
                     Stroke(u, r, u + 1, r),
@@ -4983,7 +4970,7 @@ class Painter:
                 expected = [centre(k, row) for k in range(first, last + 1)]
                 color = self._probe_color_against(before, expected, skip=last_color)
                 last_color = color
-                self._select_color(color, target, settings, epoch, apply_correction=False)
+                self._select_color(color, target, settings, epoch)
                 self._execute_stroke(
                     Stroke(first, row, last, row),
                     job.plan,
@@ -5207,7 +5194,7 @@ class Painter:
                 self._write_brush_size(box, size, settings, epoch)
                 color = self._probe_color_against(before, expected, skip=last_color)
                 last_color = color
-                self._select_color(color, target, settings, epoch, apply_correction=False)
+                self._select_color(color, target, settings, epoch)
                 extension = (
                     self._stroke_extension_pixels(
                         aiming.paint_canvas, plan, model, size
@@ -5411,7 +5398,7 @@ class Painter:
             color = self._probe_color_against(
                 before, [center(k, row) for k in range(first, last + 1)]
             )
-            self._select_color(color, target, settings, epoch, apply_correction=False)
+            self._select_color(color, target, settings, epoch)
             x0, y0 = grid.cursor_point(first + 0.5, row + 0.5)
             x1, y1 = grid.cursor_point(last + 0.5, row + 0.5)
             # One shared y, exactly as the executor commands a same-row run.
@@ -7875,8 +7862,6 @@ class Painter:
         target: PaintingTarget,
         settings: PainterSettings,
         epoch: int,
-        *,
-        apply_correction: bool = True,
     ) -> None:
         """Type a six-digit color into Rust's live hex field.
 
@@ -7885,11 +7870,7 @@ class Painter:
         steal focus from the painting UI on some layouts.
         """
 
-        picker_color = (
-            target.color_correction.correct(color)
-            if apply_correction and target.color_correction is not None
-            else color
-        )
+        picker_color = color
         box = target.hex_color_box
         self._safe_click(
             normalized_point(box, 0.5, 0.5),
