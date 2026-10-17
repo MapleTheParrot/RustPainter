@@ -10,7 +10,6 @@ sign is still left for the manual selector instead of returning a confident gues
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 from PIL import Image

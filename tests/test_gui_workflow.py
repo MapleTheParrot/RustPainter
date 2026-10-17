@@ -18,7 +18,6 @@ from PySide6.QtGui import (
     QDragEnterEvent,
     QDropEvent,
     QKeyEvent,
-    QKeySequence,
     QMouseEvent,
     QShortcut,
 )
@@ -26,7 +25,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QGraphicsSceneMouseEvent,
-    QMessageBox,
 )
 
 import app.gui.main_window as main_window_module

@@ -35,6 +35,8 @@ import numpy as np
 if TYPE_CHECKING:
     from PIL.Image import Image
 
+    from .sign_export import SignExport
+
 
 LOGGER = logging.getLogger("rust_painter.texel_grid")
 
@@ -1036,8 +1038,6 @@ class TexelGridModel:
         unanchored one takes an export of its own size whole.  None when the
         export is not this texture's size.
         """
-
-        from .sign_export import SignExport  # noqa: F401  (type only)
 
         if (export.columns, export.rows) == (self.columns, self.rows) and not self.anchored:
             return export

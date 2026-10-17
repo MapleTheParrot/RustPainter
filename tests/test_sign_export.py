@@ -4,7 +4,6 @@ import os
 import time
 from pathlib import Path
 
-import numpy as np
 from PIL import Image
 
 from app.sign_export import ExportWatcher, load_export

@@ -18,13 +18,9 @@ from PIL import Image
 from app.timelapse_export import (
     AVI_FORMAT,
     GIF_FORMAT,
-    MP4_FORMAT,
     ExportCancelled,
     ExportError,
-    available_formats,
     export_session,
-    format_for,
-    format_for_suffix,
     session_frames,
 )
 
@@ -173,9 +169,3 @@ def test_an_empty_recording_is_refused_rather_than_written(tmp_path: Path) -> No
     with pytest.raises(ExportError, match="no frames"):
         export_session([], destination, video_format=AVI_FORMAT)
     assert not destination.exists()
-
-
-def _has_ffmpeg() -> bool:
-    from app.timelapse_export import find_ffmpeg
-
-    return find_ffmpeg() is not None

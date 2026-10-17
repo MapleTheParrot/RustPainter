@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from math import hypot
-from typing import TYPE_CHECKING, Any, Iterator, NamedTuple, TypeAlias
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
 
 if TYPE_CHECKING:
     import numpy as np
@@ -183,16 +183,6 @@ class ScreenRect:
             raise ValueError("Rectangle needs width/height or right/bottom")
         return cls(left, top, width, height)
 
-    @classmethod
-    def from_points(
-        cls, start: tuple[int, int], end: tuple[int, int]
-    ) -> "ScreenRect":
-        """Build from two exclusive-edge coordinates in either drag direction."""
-
-        left, right = sorted((start[0], end[0]))
-        top, bottom = sorted((start[1], end[1]))
-        return cls(left, top, right - left, bottom - top)
-
 
 # A concise alias is useful in calibration/profile code.
 Rect = ScreenRect
@@ -336,10 +326,6 @@ class PaintStatistics:
     estimated_mouse_travel: float = 0.0
     estimated_seconds: float = 0.0
 
-    @property
-    def total_pixels(self) -> int:
-        return self.painted_pixels + self.unpainted_pixels
-
 
 @dataclass(frozen=True, slots=True)
 class PaintPlan:
@@ -381,8 +367,3 @@ class PaintPlan:
             painted_pixels=self.painted_pixels,
             unpainted_pixels=self.unpainted_pixels,
         )
-
-    def iter_strokes(self) -> Iterator[tuple[RGBColor, Stroke]]:
-        for group in self.color_groups:
-            for stroke in group.strokes:
-                yield group.color, stroke

@@ -316,16 +316,6 @@ class CalibrationOverlay(QWidget):
             self.setFocus(Qt.FocusReason.OtherFocusReason)
         super().enterEvent(event)
 
-    @property
-    def selected_rect(self) -> Rect | None:
-        return self._result
-
-    @property
-    def selection_rect(self) -> Rect | None:
-        """Alias used by a few UI integrations."""
-
-        return self._result
-
     def exec(self) -> Rect | None:
         """Run a small nested event loop and return ``None`` on Escape/close."""
 

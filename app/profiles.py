@@ -118,37 +118,6 @@ def _rect_dict(value: Rect | None) -> dict[str, int] | None:
     return None if value is None else value.to_dict()
 
 
-def _enum_value(value: object, enum_type: type, aliases: Mapping[str, str], label: str) -> str:
-    raw = value.value if hasattr(value, "value") else value
-    key = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
-    key = aliases.get(key, key)
-    try:
-        return enum_type(key).value
-    except ValueError as exc:
-        choices = ", ".join(item.value for item in enum_type)
-        raise ProfileDataError(f"{label} must be one of: {choices}") from exc
-
-
-_HUE_ALIASES = {
-    "top_bottom": "top_to_bottom",
-    "bottom_top": "bottom_to_top",
-}
-_SATURATION_ALIASES = {
-    "left_to_right": "left_low",
-    "left_low_right_high": "left_low",
-    "right_high": "left_low",
-    "right_to_left": "left_high",
-    "left_high_right_low": "left_high",
-    "right_low": "left_high",
-}
-_VALUE_ALIASES = {
-    "top_to_bottom": "top_bright",
-    "top_bright_bottom_dark": "top_bright",
-    "bottom_to_top": "top_dark",
-    "top_dark_bottom_bright": "top_dark",
-}
-
-
 @dataclass(frozen=True, slots=True)
 class MonitorMetadata:
     """Display facts recorded at calibration time, in physical coordinates."""
@@ -384,10 +353,6 @@ class CalibrationProfile:
         )
 
     @property
-    def is_calibrated(self) -> bool:
-        return self.is_ready
-
-    @property
     def calibration_status(self) -> dict[str, bool]:
         return {
             "canvas": self.canvas is not None,
@@ -400,21 +365,6 @@ class CalibrationProfile:
             "save_button": self.save_button is not None,
             "download_button": self.download_button is not None,
         }
-
-    @property
-    def canvas_summary(self) -> str:
-        if self.canvas is None:
-            return "Not calibrated"
-        return (
-            f"{self.canvas.width} x {self.canvas.height} "
-            f"({self.canvas.aspect_ratio:.4f}:1)"
-        )
-
-    @property
-    def display_label(self) -> str:
-        if self.canvas is None:
-            return self.name
-        return f"{self.name} - {self.canvas.width} x {self.canvas.height}"
 
     def touch(self) -> None:
         self.updated_at = _utc_now()
@@ -569,8 +519,6 @@ class ProfileStore:
             return None
         return next((profile for profile in profiles if profile.id == default_id), profiles[0])
 
-    default_profile = get_default
-
     def ensure_default_profile(self, name: str = "Default") -> Profile:
         existing = self.get_default()
         if existing is not None:
@@ -609,25 +557,25 @@ class ProfileStore:
             # every profile. Comparing against the saved copy also prevents an
             # unrelated per-sign save from being mistaken for recalibration.
             changed_shared = {
-                field
-                for field in SHARED_CALIBRATION_FIELDS
+                name
+                for name in SHARED_CALIBRATION_FIELDS
                 if (
                     previous is not None
-                    and getattr(candidate, field) != getattr(previous, field)
+                    and getattr(candidate, name) != getattr(previous, name)
                 )
                 or (
                     previous is None
-                    and getattr(candidate, field) is not None
+                    and getattr(candidate, name) is not None
                 )
             }
             shared = self._shared_calibration(profiles)
-            for field in SHARED_CALIBRATION_FIELDS:
-                if field not in changed_shared and getattr(candidate, field) is None:
-                    setattr(candidate, field, shared.get(field))
-            for field in changed_shared:
-                value = getattr(candidate, field)
+            for name in SHARED_CALIBRATION_FIELDS:
+                if name not in changed_shared and getattr(candidate, name) is None:
+                    setattr(candidate, name, shared.get(name))
+            for name in changed_shared:
+                value = getattr(candidate, name)
                 for item in profiles:
-                    setattr(item, field, value)
+                    setattr(item, name, value)
             if index is None:
                 profiles.append(candidate)
             else:
@@ -681,19 +629,6 @@ class ProfileStore:
             self._write(profiles, selected.id)
             return Profile.from_dict(selected.to_dict())
 
-    def import_profile(self, path: str | Path, *, make_default: bool | None = None) -> Profile:
-        try:
-            with Path(path).open("r", encoding="utf-8-sig") as handle:
-                value = json.load(handle)
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ProfileDataError(f"Could not read profile {path}: {exc}") from exc
-        return self.save(Profile.from_dict(_mapping(value, "profile")), make_default=make_default)
-
-    @staticmethod
-    def export_profile(profile: Profile, path: str | Path) -> None:
-        destination = Path(path)
-        _atomic_json_write(destination, profile.to_dict())
-
     def _load(self) -> tuple[list[Profile], str | None]:
         if not self.path.exists():
             return [], None
@@ -733,8 +668,8 @@ class ProfileStore:
         # the next write persists the normalized form.
         shared = self._shared_calibration(profiles)
         for profile in profiles:
-            for field, rectangle in shared.items():
-                setattr(profile, field, rectangle)
+            for name, rectangle in shared.items():
+                setattr(profile, name, rectangle)
         return profiles, None if default_id is None else str(default_id)
 
     @staticmethod

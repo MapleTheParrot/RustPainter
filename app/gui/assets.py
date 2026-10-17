@@ -12,7 +12,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
 
@@ -81,10 +81,6 @@ def icon(name: str, size: int = 64, color: str | None = None) -> QIcon:
 
     source = tinted_pixmap(name, color, size) if color else pixmap(name, size)
     return QIcon(source)
-
-
-def icon_size(edge: int) -> QSize:
-    return QSize(edge, edge)
 
 
 @lru_cache(maxsize=None)

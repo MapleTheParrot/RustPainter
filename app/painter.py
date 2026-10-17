@@ -18,6 +18,8 @@ from enum import Enum
 from types import SimpleNamespace
 from typing import Any, Callable, ClassVar, Iterator, Sequence
 
+import numpy as np
+
 from .brush_calibration import (
     BRUSH_SIZE_MAX,
     BRUSH_SIZE_MIN,
@@ -916,7 +918,6 @@ class Painter:
         self._export_reader: "Callable[[], SignExport | None] | None" = None
         self._native_plan: PaintPlan | None = None
         self._last_export: SignExport | None = None
-        self._exports_taken = 0
         # Per-cell aim corrections in screen pixels, learned by the touch-up
         # from where a cell's dab actually landed.  Cleared per job.
         self._cell_nudges: dict[tuple[int, int], tuple[int, int]] = {}
@@ -1255,7 +1256,6 @@ class Painter:
             return None
         with self._condition:
             self._last_export = export
-            self._exports_taken += 1
         LOGGER.info(
             "Read the sign's texture from Rust's export for %s: %d of %d texels painted",
             why,
@@ -1520,11 +1520,6 @@ class Painter:
                 )
         thread.start()
         return True
-
-    def start_or_resume(self) -> bool:
-        if self.state == PainterState.PAUSED:
-            return self.resume()
-        return self.start()
 
     def pause(self, reason: str = "user") -> bool:
         # Publish the request before waiting for the input gate.  This prevents
@@ -1988,8 +1983,6 @@ class Painter:
         is one surface and not an earlier artwork.
         """
 
-        import numpy as np
-
         from .verification import capture_looks_bare, sample_cell_colors
 
         if job.bare_canvas is not None or job.settings.verify_passes <= 0:
@@ -2404,8 +2397,6 @@ class Painter:
         consecutive probes at the same place from choosing alike.
         """
 
-        import numpy as np
-
         pixels = np.asarray(capture.convert("RGB"), dtype=np.float32)
         height, width = pixels.shape[:2]
         samples = []
@@ -2542,8 +2533,6 @@ class Painter:
     def _reuse_saved_calibration(self, job: _Job) -> bool:
         """Use saved measurements only while visible sign edges still match."""
 
-        import numpy as np
-
         settings = job.settings
         target = job.target
         model = target.brush_size_model
@@ -2653,8 +2642,6 @@ class Painter:
 
     def _check_stored_cursor_map(self, job: _Job, grid: TexelGridModel) -> bool:
         """Dab a lattice through a stored map and read the export: all exact?"""
-
-        import numpy as np
 
         target = job.target
         settings = job.settings
@@ -2914,8 +2901,6 @@ class Painter:
     def _remember_bare_color(self, capture: Any) -> None:
         """Keep the median colour of a capture of the cleared sign."""
 
-        import numpy as np
-
         try:
             pixels = np.asarray(capture.convert("RGB"), dtype=np.float32).reshape(-1, 3)
             median = np.median(pixels, axis=0)
@@ -2929,8 +2914,6 @@ class Painter:
 
     def _canvas_changed(self, before: Any, after: Any) -> bool:
         """Whether two captures of the sign differ by more than capture noise."""
-
-        import numpy as np
 
         first = np.asarray(before.convert("RGB"), dtype=np.float32)
         second = np.asarray(after.convert("RGB"), dtype=np.float32)
@@ -2948,8 +2931,6 @@ class Painter:
         what makes the result independent of Rust's preview tile and of how
         close the camera happens to be standing.
         """
-
-        import numpy as np
 
         target = job.target
         settings = job.settings
@@ -3095,8 +3076,6 @@ class Painter:
         ``None`` when no grid was measured, which leaves the sampler on the
         rectangle's own even spacing.
         """
-
-        import numpy as np
 
         grid = job.texel_grid
         if grid is None or not grid.agrees_with(canvas):
@@ -3250,8 +3229,6 @@ class Painter:
         each export into a table of which texel every pixel stamps.  The map
         is then proved with a lattice of dabs before anything trusts it.
         """
-
-        import numpy as np
 
         target = job.target
         settings = job.settings
@@ -4136,7 +4113,6 @@ class Painter:
         try:
             import json
 
-            import numpy as np
             from PIL import Image
 
             directory = Path(directory)
@@ -4162,8 +4138,6 @@ class Painter:
         than the fastest clean pair, so the timing in use always has a
         proven step of margin.  Never slower than the floors.
         """
-
-        import numpy as np
 
         settings = job.settings
         grid = job.texel_grid
@@ -4272,8 +4246,6 @@ class Painter:
     ) -> "Callable[[GridProbePlan], np.ndarray]":
         """The grid probes' stamping hand: dab a batch of points, return the diff."""
 
-        import numpy as np  # noqa: F401  (the closure's return type)
-
         target = job.target
         settings = job.settings
         park = self._park_point(target)
@@ -4325,7 +4297,6 @@ class Painter:
         try:
             import json
 
-            import numpy as np
             from PIL import Image
 
             run = self._probe_diagnostics_run
@@ -4362,8 +4333,6 @@ class Painter:
         per axis is under fifty dabs, each a single press, and every one of
         them is wiped with the brush probes before the artwork starts.
         """
-
-        import numpy as np
 
         target = job.target
         settings = job.settings
@@ -4572,8 +4541,6 @@ class Painter:
         # a dot that never landed: an earlier probe's mark, or the artwork's
         # own colour on a sign painted before.  Those are left out of the
         # count rather than read as drops.
-        import numpy as np
-
         pixels = np.asarray(before.convert("RGB"), dtype=np.float32)
         judgeable = []
         for x, y in expected:
@@ -5162,7 +5129,6 @@ class Painter:
             for size in self._DAB_PROBE_SIZES
             for sweep in (False, True)
         ]
-        import numpy as np
 
         try:
             epoch = self._pause_generation_value()
@@ -5494,7 +5460,6 @@ class Painter:
             after = self._screen_capture(canvas)
         finally:
             self.input.key_up(self._LINE_TOOL_KEY)
-        import numpy as np
 
         mask = stamp_diff(before, after) >= self._LINE_PROBE_DIFF_FLOOR
         rows = np.flatnonzero(mask.any(axis=1))
@@ -6252,8 +6217,6 @@ class Painter:
         sampler takes a 3x3 median instead.
         """
 
-        import numpy as np
-
         from .verification import MEDIAN_SAMPLING_MIN_CELL_PIXELS, CellBlend
 
         centers = self._grid_cell_centers(job, plan, canvas)
@@ -6293,8 +6256,6 @@ class Painter:
         capture it was planned from), or from a capture taken now - a
         resumed job, or one painting with sizing off, has nothing else.
         """
-
-        import numpy as np
 
         from .verification import plan_layers, sample_cell_colors
 
@@ -6412,8 +6373,6 @@ class Painter:
         rounds, and the last capture becomes the next color's reference.
         The press hold is adapted from the first round's miss rate.
         """
-
-        import numpy as np
 
         from .verification import (
             apply_capture_lighting,
@@ -6880,8 +6839,6 @@ class Painter:
         reaches.
         """
 
-        import numpy as np
-
         final = np.full((plan.height, plan.width), -1, dtype=np.int32)
         for number, group in enumerate(plan.color_groups):
             radius = (max(1, group.brush_diameter) - 1) // 2
@@ -6904,8 +6861,6 @@ class Painter:
         dropped press, under a drag a skipped texel, under a Shift line the
         game not filling the span.  Each has a different fix.
         """
-
-        import numpy as np
 
         length = np.zeros((plan.height, plan.width), dtype=np.int32)
         for group in plan.color_groups:
@@ -6932,8 +6887,6 @@ class Painter:
         more, so its attempt count goes up; a cell at the limit joins
         ``job.deferred_refill_cells`` and is reported once with the total.
         """
-
-        import numpy as np
 
         miss = np.asarray(miss, dtype=np.bool_)
         if job is None:
@@ -6976,8 +6929,6 @@ class Painter:
 
         Returns whether the loop's applied color and Size may have changed.
         """
-
-        import numpy as np
 
         from .verification import touch_up_plan
 
@@ -7082,8 +7033,6 @@ class Painter:
         that remain untouched after the repair budget are an error. Plan-uncovered (for example transparent) texels are never
         part of that verdict.
         """
-
-        import numpy as np
 
         from .verification import (
             Mismatch,
@@ -7493,8 +7442,6 @@ class Painter:
         them, for the rest of the pass to paint from.
         """
 
-        import numpy as np
-
         from .verification import UNRELIABLE_CAPTURE_FRACTION, touch_up_plan
 
         settings = job.settings
@@ -7712,8 +7659,6 @@ class Painter:
         the export cannot place is stepped through the four directions.
         """
 
-        import numpy as np
-
         rows, cols = indices.shape
         missed = np.argwhere(targets & still_wrong)
         if len(missed) == 0:
@@ -7752,7 +7697,6 @@ class Painter:
                         step = candidate + 1
                 nudge = (-found[0] * step, -found[1] * step)
             else:
-                tried = sum(1 for _ in [current]) if current != (0, 0) else 0
                 order = self._CELL_NUDGE_SEARCH
                 position = 0
                 if current != (0, 0):

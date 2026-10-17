@@ -20,7 +20,6 @@ from app.image_processing import (
     sharpen_image,
 )
 from app.models import (
-    BackgroundRemovalScope,
     ImageProcessOptions,
     ScreenRect,
     SharpenMode,

@@ -216,18 +216,6 @@ def test_brush_size_is_committed_by_clearing_the_field_and_pressing_enter() -> N
     )
 
 
-def _typed_keys(controller: MockInputController) -> str:
-    """Every character the painter typed, in order."""
-
-    return "".join(
-        event.value
-        for event in controller.events
-        if event.kind == "key_down"
-        and isinstance(event.value, str)
-        and len(event.value) == 1
-    )
-
-
 def test_optimized_plan_switches_brush_size() -> None:
     controller = MockInputController()
     profile = _sized_profile("Size aware")

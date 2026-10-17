@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from app.models import PaintMode, PaintPlan
 from app.paint_plan import count_unmerged_strokes, generate_merged_color_groups
@@ -9,7 +8,6 @@ from app.paint_optimizer import (
     BrushCapabilities,
     absorb_insignificant_regions,
     merge_similar_colors,
-    mode_options,
     optimize_paint_plan,
     simplify_colors,
 )

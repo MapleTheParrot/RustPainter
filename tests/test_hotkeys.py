@@ -6,7 +6,6 @@ from typing import Any, Callable
 import pytest
 
 from app.hotkeys import (
-    DEFAULT_HOTKEYS,
     MOD_NOREPEAT,
     GlobalHotkeyManager,
     HotkeyRegistrationError,

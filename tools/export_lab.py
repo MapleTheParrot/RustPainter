@@ -568,11 +568,9 @@ def cadence(lab: Lab, args) -> None:
     up next to the drop count.
     """
 
-    from PIL import Image
-
     lab.clear()
     lab.size(args.size)
-    cols, rows = lab.columns, lab.rows
+    rows = lab.rows
     hud = ScreenRect(lab.canvas.left - 87, lab.canvas.top + rows * 0 - 1174 + 1360 - (-1174 - lab.canvas.top) - 1174 + 1174, 260, 80)
     # The FPS counter sits at the bottom-left of the Rust window: 260x80 px
     # above the window's bottom edge, which is the canvas top minus 266

@@ -115,7 +115,6 @@ def fuzzy_score(query: str, entry: SignCatalogEntry) -> float:
         return 1.0
     candidate_words = _words(entry.search_text)
     name_words = _words(entry.name)
-    candidate = " ".join(candidate_words)
     compact_query = "".join(query_words)
     compact_candidate = "".join(candidate_words)
     if all(word in name_words for word in query_words):

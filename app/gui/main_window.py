@@ -1280,7 +1280,6 @@ class MainWindow(QMainWindow):
         self._debug_input_gate = threading.RLock()
         self._debug_controller: Any = None
         self._debug_thread: threading.Thread | None = None
-        self._calibration_overlay: Any = None
         self._calibration_overlay_decision: tuple[Any, ...] | None = None
         self._calibration_preview: CalibrationPreviewOverlay | None = None
         self._applying_speed_preset = False
@@ -4055,14 +4054,6 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _hotkey_edit(default: str) -> _HotkeyEdit:
         return _HotkeyEdit(default)
-
-    @staticmethod
-    def _set_form_rows_visible(layout: QFormLayout, visible: bool) -> None:
-        for row in range(layout.rowCount()):
-            for role in (QFormLayout.ItemRole.LabelRole, QFormLayout.ItemRole.FieldRole):
-                item = layout.itemAt(row, role)
-                if item and item.widget():
-                    item.widget().setVisible(visible)
 
     # -------------------------------------------------------- image processing
 
@@ -8228,14 +8219,6 @@ class MainWindow(QMainWindow):
         if value in self._STATUS_OVERLAY_WORDS and self._status_overlay_linger.isActive():
             return self._STATUS_OVERLAY_WORDS[value]
         return self._STATUS_OVERLAY_IDLE
-
-    @staticmethod
-    def _union_rect(*rectangles: ScreenRect) -> ScreenRect:
-        left = min(rect.left for rect in rectangles)
-        top = min(rect.top for rect in rectangles)
-        right = max(rect.right for rect in rectangles)
-        bottom = max(rect.bottom for rect in rectangles)
-        return ScreenRect(left, top, right - left, bottom - top)
 
     @Slot()
     def _capture_reference(self) -> None:

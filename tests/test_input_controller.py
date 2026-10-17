@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-import os
 import threading
 
 import pytest
 
 from app.input_controller import (
-    MockInputController,
     MouseButton,
     SendInputController,
-    create_system_input_controller,
     virtual_key_code,
     virtual_key_name,
 )

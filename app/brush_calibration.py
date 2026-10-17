@@ -456,11 +456,6 @@ class BrushSizeModel:
 
         return _quantized_field_size(self.size_for_fraction(fraction))
 
-    def clamped_size_for_fraction_x(self, fraction: float) -> float:
-        """``size_for_fraction_x`` quantized and held inside the field's range."""
-
-        return _quantized_field_size(self.size_for_fraction_x(fraction))
-
     @property
     def smallest_fraction(self) -> float:
         return self.fraction_for_size(BRUSH_SIZE_MIN)
