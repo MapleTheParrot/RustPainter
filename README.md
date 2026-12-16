@@ -3,7 +3,6 @@
 <p align="center">
   <img src="RustPainterIcon.png" alt="RustPainter icon" width="128">
   &nbsp;&nbsp;
-  <a href="https://discord.gg/VMNQtgD3v"><img src="assets/discord.svg" alt="Join the RustPainter Discord" width="128"></a>
 </p>
 
 RustPainter is a Windows app that takes an image and paints it onto a sign in Rust for you. It uses normal mouse input, so you set up the parts of Rust's paint UI it needs to click first.
@@ -30,13 +29,9 @@ basically, it handles the clicking and color picking part so you can turn an ima
 
 this is the first public version of a tool I made for myself, and it works well for how I use it. The setup might still be confusing on a new PC or a different Rust UI layout though, so start with a small test image first.
 
-if you try it, [join the Discord](https://discord.gg/VMNQtgD3v) and let me know what was confusing or what went wrong. That is basically what this release is for.
-
 ## Public test build
 
 want to try it? [download the latest Windows test build](https://github.com/MapleTheParrot/RustPainter/releases/latest), then run `RustPainter.exe`. you dont need Python or anything else installed.
-
-this is still early, so start with a small image first. if something is confusing or it paints wrong, [join the Discord](https://discord.gg/VMNQtgD3v) and let me know what happened.
 
 you will need Windows 10 or 11 and Rust running in borderless or windowed mode.
 
@@ -52,10 +47,6 @@ For translucent paintings, set **Brush opacity** beside the preview to the same 
 `Ctrl+Alt+S` starts, pauses, or resumes a paint job. `Ctrl+Alt+B` stops it immediately and releases the mouse button. `Ctrl+Alt+O` toggles the calibrated boxes on screen. You can record any other available keyboard shortcut in Safety settings by pressing the shortcut and then Enter.
 
 keep a hand near your stop shortcut on your first few runs and dont leave it painting unattended.
-
-## Need help?
-
-[<img src="assets/discord.svg" alt="Discord" width="28" valign="middle"> Join the Discord](https://discord.gg/VMNQtgD3v)
 
 ## Run from source
 
